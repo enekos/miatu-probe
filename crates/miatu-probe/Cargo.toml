@@ -1,0 +1,22 @@
+[package]
+name = "miatu-probe"
+description = "Continuous CPU profiling probe for miatu: frame-pointer sampling, in-process symbolisation, pprof upload"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["https"]
+https = ["dep:rustls", "ureq/rustls-no-provider", "ureq/rustls-webpki-roots"]
+
+[dependencies]
+backtrace = { workspace = true }
+flate2 = { workspace = true }
+libc = { workspace = true }
+rustls = { workspace = true, optional = true }
+ureq = { workspace = true }
+
+[lints]
+workspace = true

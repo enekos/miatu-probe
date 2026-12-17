@@ -1,0 +1,223 @@
+//! The `miatu-probe` thread: empties the sample buffer, counts identical
+//! stacks, and hands a window to the uploader every period. It never blocks on
+//! symbolisation or the network, so the buffer keeps draining while those run.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::pprof::Window;
+use crate::ring::MAX_DEPTH;
+use crate::sampler::{self, Sampler};
+use crate::stackmap;
+use crate::stats::{Counters, bump};
+
+/// Frame words one window may hold across its distinct stacks (4 MiB).
+const MAX_WINDOW_WORDS: usize = 512 * 1024;
+const MAX_WINDOW_STACKS: usize = 50_000;
+const STACK_MAP_INTERVAL: Duration = Duration::from_secs(1);
+const STACK_MAP_MIN_INTERVAL: Duration = Duration::from_millis(100);
+/// How far above the configured period a measured one is still believed.
+const MAX_PERIOD_STRETCH: u64 = 64;
+
+/// Nanoseconds of CPU one sample of a window stands for.
+///
+/// The timer is asked for one tick per `nominal` nanoseconds of process CPU
+/// time, but kernels deliver fewer: macOS falls behind as the rate goes up,
+/// and Linux cannot tick faster than its scheduler. Counting each sample as
+/// `nominal` would under-report, so the window's measured CPU time is spread
+/// over the ticks it actually got. Never below `nominal` (the timer cannot
+/// run fast), and capped so that a window with almost no ticks is not blown
+/// up into one enormous sample.
+pub(crate) fn effective_period(nominal: u64, cpu_nanos: Option<u64>, ticks: u64) -> u64 {
+    match cpu_nanos {
+        Some(cpu_nanos) if ticks > 0 => {
+            (cpu_nanos / ticks).clamp(nominal, nominal.saturating_mul(MAX_PERIOD_STRETCH))
+        }
+        _ => nominal,
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Aggregator {
+    stacks: HashMap<Box<[usize]>, u64>,
+    words: usize,
+}
+
+impl Aggregator {
+    /// Counts one sample; `false` when the window is full and the stack is new.
+    pub(crate) fn add(&mut self, frames: &[usize]) -> bool {
+        if let Some(count) = self.stacks.get_mut(frames) {
+            *count += 1;
+            return true;
+        }
+        if self.stacks.len() >= MAX_WINDOW_STACKS || self.words + frames.len() > MAX_WINDOW_WORDS {
+            return false;
+        }
+        self.words += frames.len();
+        self.stacks.insert(frames.into(), 1);
+        true
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<(Box<[usize]>, u64)> {
+        self.words = 0;
+        self.stacks.drain().collect()
+    }
+}
+
+pub(crate) struct Collector {
+    pub(crate) sampler: Sampler,
+    pub(crate) stop: Receiver<()>,
+    pub(crate) windows: SyncSender<Window>,
+    pub(crate) counters: Arc<Counters>,
+    pub(crate) period: Duration,
+    pub(crate) period_nanos: u64,
+    pub(crate) tick: Duration,
+    pub(crate) keep_empty_windows: bool,
+}
+
+impl Collector {
+    pub(crate) fn run(mut self) {
+        let mut aggregator = Aggregator::default();
+        let mut scratch = Vec::with_capacity(MAX_DEPTH);
+        let mut window_start = (SystemTime::now(), Instant::now());
+        let mut window_cpu = sampler::process_cpu_nanos();
+        let mut window_ticks = 0;
+        let mut stack_map_read = Instant::now();
+
+        loop {
+            // A message and a dropped sender both mean "stop".
+            let stopping = !matches!(
+                self.stop.recv_timeout(self.tick),
+                Err(RecvTimeoutError::Timeout)
+            );
+            if stopping {
+                self.sampler.halt();
+            }
+
+            let mut overflow = 0;
+            self.sampler.drain(&mut scratch, |frames, _span| {
+                if !aggregator.add(frames) {
+                    overflow += 1;
+                }
+            });
+            bump(&self.counters.window_full, overflow);
+            let ticks = self.publish_counts();
+
+            let elapsed = window_start.1.elapsed();
+            if stopping || elapsed >= self.period {
+                let stacks = aggregator.take();
+                let cpu = sampler::process_cpu_nanos();
+                let used = cpu
+                    .zip(window_cpu)
+                    .map(|(now, then)| now.saturating_sub(then));
+                let period_nanos =
+                    effective_period(self.period_nanos, used, ticks.saturating_sub(window_ticks));
+                window_cpu = cpu;
+                window_ticks = ticks;
+                if !stacks.is_empty() || self.keep_empty_windows {
+                    let window = Window {
+                        start: window_start.0,
+                        duration: elapsed,
+                        period_nanos,
+                        stacks,
+                    };
+                    // Never wait for the uploader: a full queue costs this window.
+                    if self.windows.try_send(window).is_err() {
+                        bump(&self.counters.batches_dropped, 1);
+                    }
+                }
+                window_start = (SystemTime::now(), Instant::now());
+            }
+            if stopping {
+                return;
+            }
+
+            let age = stack_map_read.elapsed();
+            let missed = self.sampler.take_stack_miss();
+            if age >= STACK_MAP_INTERVAL || (missed && age >= STACK_MAP_MIN_INTERVAL) {
+                // An unreadable map keeps the previous snapshot; samples on
+                // stacks it lacks are recorded without frames and counted.
+                let _: Option<usize> = stackmap::refresh();
+                stack_map_read = Instant::now();
+            }
+        }
+    }
+
+    /// Copies the handler's counters out; returns the ticks seen so far,
+    /// recorded or not.
+    fn publish_counts(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let counts = self.sampler.counts();
+        self.counters.taken.store(counts.taken, Relaxed);
+        self.counters.buffer_full.store(counts.dropped, Relaxed);
+        self.counters.pc_only.store(counts.pc_only, Relaxed);
+        self.counters
+            .depth_capped
+            .store(counts.depth_capped, Relaxed);
+        counts.taken + counts.dropped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn period_follows_measured_cpu_time_within_limits() {
+        let nominal = 10_000_000;
+        assert_eq!(effective_period(nominal, None, 50), nominal);
+        assert_eq!(effective_period(nominal, Some(1_000_000_000), 0), nominal);
+        assert_eq!(effective_period(nominal, Some(1_000_000_000), 100), nominal);
+        assert_eq!(
+            effective_period(nominal, Some(1_000_000_000), 80),
+            12_500_000
+        );
+        assert_eq!(effective_period(nominal, Some(1_000_000_000), 200), nominal);
+        assert_eq!(
+            effective_period(nominal, Some(u64::MAX), 1),
+            nominal * MAX_PERIOD_STRETCH
+        );
+    }
+
+    #[test]
+    fn identical_stacks_are_counted_together() {
+        let mut aggregator = Aggregator::default();
+        assert!(aggregator.add(&[1, 2, 3]));
+        assert!(aggregator.add(&[1, 2, 3]));
+        assert!(aggregator.add(&[1, 2]));
+        let mut stacks = aggregator.take();
+        stacks.sort();
+        assert_eq!(
+            stacks,
+            vec![
+                (vec![1, 2].into_boxed_slice(), 1),
+                (vec![1, 2, 3].into_boxed_slice(), 2)
+            ]
+        );
+        assert!(aggregator.take().is_empty());
+    }
+
+    #[test]
+    fn a_full_window_refuses_new_stacks_but_still_counts_known_ones() {
+        let mut aggregator = Aggregator::default();
+        let deep = vec![7usize; MAX_DEPTH];
+        let mut accepted = 0usize;
+        for i in 0..MAX_WINDOW_WORDS {
+            let mut stack = deep.clone();
+            stack[0] = i;
+            if !aggregator.add(&stack) {
+                break;
+            }
+            accepted += 1;
+        }
+        assert_eq!(accepted, MAX_WINDOW_WORDS / MAX_DEPTH);
+        let mut known = deep.clone();
+        known[0] = 0;
+        assert!(aggregator.add(&known));
+        assert!(!aggregator.add(&[usize::MAX]));
+        assert_eq!(aggregator.take().len(), accepted);
+        assert!(aggregator.add(&[usize::MAX]));
+    }
+}

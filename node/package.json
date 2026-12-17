@@ -1,0 +1,36 @@
+{
+  "name": "@miatu/probe",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Continuous profiling probe for Node.js: V8 CPU profiles as pprof, joined to code by miatu",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./register": {
+      "import": "./dist/src/register.js",
+      "require": "./dist/src/register-cjs.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/src"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json && node --test --test-concurrency=1 \"dist/test/*.test.js\"",
+    "burn": "node --import @miatu/probe/register dist/examples/burn.js",
+    "bench": "node scripts/overhead.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
