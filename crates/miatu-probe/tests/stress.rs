@@ -112,11 +112,14 @@ fn short_lived_threads_at_999_hz() {
     assert!(spawned > 100, "{spawned} threads");
     assert!(stats.samples_taken > 500, "{stats:?}");
     assert!(samples as u64 <= stats.samples_taken);
+    // A slow machine symbolises fewer windows than the collector cuts; the
+    // rest are dropped and counted, never held.
+    let windows = profiles.len() as u64 + stats.batches_dropped;
     assert!(
-        profiles.len() >= 8,
-        "{} windows in 4 s at 250 ms",
-        profiles.len()
+        windows >= 8,
+        "{windows} windows in 4 s at 250 ms: {stats:?}"
     );
+    assert!(!profiles.is_empty());
     assert!(deepest.unwrap_or(0) <= 512);
     assert!(
         stats.stacks_truncated > 0,

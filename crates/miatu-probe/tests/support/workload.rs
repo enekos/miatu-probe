@@ -42,7 +42,9 @@ pub fn burn_cold(state: u64, scale: u64) -> u64 {
 #[inline(never)]
 pub fn round(state: u64) -> u64 {
     let scale = 1 + (state >> 40) % 8;
-    burn_cold(burn_hot(state, scale), scale)
+    let hot = burn_hot(state, scale);
+    // Not a tail call: `round` must stay on the stack while `burn_cold` runs.
+    black_box(burn_cold(hot, scale))
 }
 
 /// Runs rounds on `threads` threads until `duration` has passed; returns the

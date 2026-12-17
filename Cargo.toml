@@ -43,4 +43,5 @@ allow_attributes_without_reason = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-debug = "line-tables-only"
+# Function names with their module path, files and lines; no types or variables.
+debug = "limited"

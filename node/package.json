@@ -25,7 +25,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test --test-concurrency=1 \"dist/test/*.test.js\"",
+    "test": "tsc -p tsconfig.json && node --test --test-concurrency=1 dist/test/*.test.js",
     "burn": "node --import @miatu/probe/register dist/examples/burn.js",
     "bench": "node scripts/overhead.mjs"
   },

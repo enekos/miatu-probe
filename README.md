@@ -14,7 +14,7 @@ let _probe = miatu_probe::start(miatu_probe::Config::from_env())?;
 ```
 
 Build with frame pointers (`RUSTFLAGS="-C force-frame-pointers=yes"`) and
-`debug = "line-tables-only"`, not stripped. Linux and macOS, x86_64 and
+`debug = "limited"`, not stripped. Linux and macOS, x86_64 and
 aarch64. About 0.3% overhead at 99 Hz.
 
 ## Node.js

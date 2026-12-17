@@ -26,8 +26,10 @@
 //!
 //!   Without them stacks are cut short or wrong (never unsafe: every frame
 //!   record is checked against the thread's stack bounds before it is read).
-//! - **Line tables** for file names and line numbers: `debug =
-//!   "line-tables-only"` (or more) in the release profile, and symbols not
+//! - **Debug info** for names, files and line numbers: `debug = "limited"`
+//!   (or more) in the release profile. `"line-tables-only"` works too, but
+//!   functions then lose their module path (`burn_hot`, not
+//!   `app::workload::burn_hot`). Symbols not
 //!   stripped. Without them samples still carry function names where the
 //!   symbol table has them.
 //!

@@ -78,7 +78,7 @@ Environment first, code overrides it.
 | Variable | Default | |
 | --- | --- | --- |
 | `MIATU_URL` | none: the probe stays off | server origin |
-| `MIATU_KEY` | none: the probe stays off | ingest key |
+| `MIATU_KEY` | none: the probe stays off | an ingest key of the project (`mik_…`) |
 | `MIATU_PROJECT` | `default` | project name |
 | `MIATU_SERVICE` | binary or package name | |
 | `MIATU_VERSION`, `MIATU_ENV`, `MIATU_REVISION`, `MIATU_REPOSITORY` | unset | identity, as above |

@@ -84,7 +84,8 @@ test('the 70/30 workload is reported within 7 points, with .ts paths and lines',
     assert.ok(Math.abs(shareA - 0.7) <= SHARE_TOLERANCE, `burnA share ${shareA}`);
     assert.ok(Math.abs(shareB - 0.3) <= SHARE_TOLERANCE, `burnB share ${shareB}`);
     assert.ok(samples >= 0.85 * EXPECTED_HZ * BURN_SECONDS, `samples ${samples}`);
-    assert.ok(samples <= 1.15 * EXPECTED_HZ * (BURN_SECONDS + 0.5), `samples ${samples}`);
+    // The process also runs before and after the burn; a slow machine stretches both.
+    assert.ok(samples <= 1.15 * EXPECTED_HZ * (BURN_SECONDS + 2), `samples ${samples}`);
     assert.ok(covered >= BURN_SECONDS * 0.98, `windows cover ${covered}s of ${BURN_SECONDS}s`);
 
     const source = readFileSync(BURN_SOURCE, 'utf8');

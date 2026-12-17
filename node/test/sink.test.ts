@@ -135,7 +135,8 @@ test('once the server is back the newest batches are delivered', async () => {
     for (let index = 0; index < 5; index++) sink.push(batch(`window ${index}`, 100));
     await until(() => sink.stats().uploadsFailed >= 2);
     down = false;
-    await until(() => sink.stats().queued === 0);
+    // Not `queued === 0`: the batch being sent has already left the queue.
+    await until(() => sink.stats().uploadsOk + sink.stats().dropped === 5);
 
     const delivered = server.requests.filter((_request, index) => index >= server.requests.length - sink.stats().uploadsOk);
     assert.equal(sink.stats().uploadsOk, 2);
