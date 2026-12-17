@@ -1,4 +1,4 @@
-//! Continuous CPU profiling for [miatu](https://github.com/enekos/miatu-engine).
+//! Continuous CPU profiling for miatu.
 //!
 //! ```no_run
 //! let _probe = miatu_probe::start(miatu_probe::Config::from_env())?;

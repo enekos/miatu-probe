@@ -1,6 +1,6 @@
 # miatu-probe
 
-Runtime probes for [miatu](https://github.com/enekos/miatu-engine): continuous
+Runtime probes for miatu: continuous
 profiling that knows which function, file and commit it is looking at.
 
 - `crates/miatu-probe`: Rust
