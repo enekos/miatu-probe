@@ -49,6 +49,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl && rustup default stable
       - run: cargo test --target x86_64-unknown-linux-musl --no-default-features
+      - name: accuracy, repeated
+        run: for i in $(seq 1 6); do cargo test --target x86_64-unknown-linux-musl --no-default-features --test accuracy seventy -- --nocapture || exit 1; done
       - run: for i in $(seq 1 5); do cargo test --target x86_64-unknown-linux-musl --no-default-features --test stress || exit 1; done
 
   msrv:

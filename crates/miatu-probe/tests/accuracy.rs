@@ -100,6 +100,7 @@ fn seventy_thirty_split_is_reported_within_five_points() {
         profile.period,
         100.0 * samples as f64 / expected
     );
+    println!("outside the workload: {:?}", outside_workload(&profile));
     assert!(
         (cpu_seconds - burned).abs() <= burned * 0.15,
         "{cpu_seconds:.2}s of CPU reported, {burned}s burned"
