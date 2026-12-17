@@ -2,7 +2,7 @@
 //! its highest rate, and the probe started and stopped over and over.
 #![allow(
     unsafe_code,
-    reason = "installs a foreign SIGPROF handler to test the refusal"
+    reason = "installs a foreign SIGPROF handler and queries the disposition"
 )]
 
 mod support;
@@ -180,6 +180,33 @@ fn start_and_stop_repeatedly_under_load() {
         );
         assert!(samples > 0);
     });
+}
+
+/// Taking the handler away on stop let macOS deliver a late tick to
+/// `SIG_IGN` as if it were a function, which killed the process.
+#[test]
+fn stop_leaves_its_handler_installed() {
+    let _guard = ONE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    let probe = miatu_probe::start_with_sink(config(), MemorySink::new()).unwrap();
+    if support::skipped_under_emulation(&probe) {
+        return;
+    }
+    let _stats = probe.stop();
+
+    // SAFETY: an all-zero `sigaction` is a valid value of this plain C struct.
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: a null new action only queries; `current` is live and writable.
+    let status = unsafe { libc::sigaction(libc::SIGPROF, std::ptr::null(), &raw mut current) };
+    assert_eq!(status, 0);
+    assert_ne!(current.sa_sigaction, libc::SIG_IGN);
+    assert_ne!(current.sa_sigaction, libc::SIG_DFL);
+
+    let again = miatu_probe::start_with_sink(config(), MemorySink::new()).unwrap();
+    assert_eq!(
+        again.disabled_reason(),
+        None,
+        "its own handler is not in the way"
+    );
 }
 
 extern "C" fn foreign_handler(_signal: libc::c_int) {}

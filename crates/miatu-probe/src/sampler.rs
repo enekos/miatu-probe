@@ -35,6 +35,13 @@
 //! `ENABLED`. All four operations are `SeqCst` because this is a store/load
 //! race in both directions: with a weaker ordering both sides could miss each
 //! other. Once the stopper has seen zero, no handler will write a slot again.
+//!
+//! Stopping disarms the timer and leaves the handler installed for the rest of
+//! the process's life; it does nothing while `ENABLED` is false, and a later
+//! start reuses it. The disposition is never changed while ticks can be on
+//! their way: on macOS the kernel can pick a pending `SIGPROF` for delivery,
+//! lose a race with `sigaction(SIG_IGN)`, and hand the trampoline `SIG_IGN`
+//! (the address 1) as the function to call, which kills the process.
 #![allow(
     unsafe_code,
     reason = "signal handler, frame-pointer unwinder and libc calls live here and nowhere else"
@@ -110,11 +117,8 @@ impl Sampler {
         }
         self.halted = true;
         disarm_timer();
-        // Ignoring the signal discards one that is already pending. The
-        // disposition stays "ignore" even when it was "default" before:
-        // default means terminate, and one straggling tick must not be able
-        // to kill the application.
-        set_disposition(libc::SIG_IGN);
+        // The handler stays installed (see "Stop protocol" in the module
+        // documentation): a tick already on its way finds `ENABLED` false.
         quiesce();
     }
 
@@ -163,7 +167,7 @@ fn arm(hz: u32) -> Result<(), Disabled> {
     let Some(previous) = disposition() else {
         return Err(Disabled::Unsupported);
     };
-    if previous != libc::SIG_DFL && previous != libc::SIG_IGN {
+    if !is_free(previous) {
         return Err(Disabled::SignalInUse);
     }
     if timer_is_armed() {
@@ -200,7 +204,7 @@ fn arm(hz: u32) -> Result<(), Disabled> {
         ENABLED.store(false, Ordering::SeqCst);
         return Err(Disabled::Unsupported);
     }
-    if replaced.sa_sigaction != libc::SIG_DFL && replaced.sa_sigaction != libc::SIG_IGN {
+    if !is_free(replaced.sa_sigaction) {
         // Somebody installed a handler between the check and the install.
         ENABLED.store(false, Ordering::SeqCst);
         // SAFETY: `replaced` was filled in by the kernel a moment ago.
@@ -223,12 +227,18 @@ fn arm(hz: u32) -> Result<(), Disabled> {
     let armed =
         unsafe { libc::setitimer(libc::ITIMER_PROF, &raw const timer, std::ptr::null_mut()) };
     if armed != 0 {
-        ENABLED.store(false, Ordering::SeqCst);
-        set_disposition(libc::SIG_IGN);
         quiesce();
         return Err(Disabled::Unsupported);
     }
     Ok(())
+}
+
+/// True when `SIGPROF` has no handler of somebody else's: the disposition is
+/// default, ignore, or the handler a stopped sampler of ours left behind.
+fn is_free(disposition: libc::sighandler_t) -> bool {
+    disposition == libc::SIG_DFL
+        || disposition == libc::SIG_IGN
+        || disposition == on_sigprof as *const () as libc::sighandler_t
 }
 
 /// `tv_usec` is 32 bits wide on some targets and 64 on others.
@@ -242,17 +252,6 @@ fn disposition() -> Option<libc::sighandler_t> {
     // SAFETY: a null new action only queries; `current` is live and writable.
     let status = unsafe { libc::sigaction(libc::SIGPROF, std::ptr::null(), &raw mut current) };
     (status == 0).then_some(current.sa_sigaction)
-}
-
-fn set_disposition(handler: libc::sighandler_t) {
-    // SAFETY: an all-zero `sigaction` is a valid value of this plain C struct.
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = handler;
-    // SAFETY: `sa_mask` is a live, writable `sigset_t`.
-    let _: c_int = unsafe { libc::sigemptyset(&raw mut action.sa_mask) };
-    // SAFETY: `action` is live and holds SIG_IGN or SIG_DFL, never a function.
-    let _: c_int =
-        unsafe { libc::sigaction(libc::SIGPROF, &raw const action, std::ptr::null_mut()) };
 }
 
 fn timer_is_armed() -> bool {

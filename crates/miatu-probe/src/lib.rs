@@ -43,8 +43,10 @@
 //!
 //! The probe owns `SIGPROF` and the process profiling timer while it runs. It
 //! does not start when another handler or an armed timer is already there.
-//! When it stops, `SIGPROF` is left ignored rather than reset to its default
-//! action (terminate), so a late tick cannot kill the process. Slow system
+//! When it stops it disarms the timer and leaves its handler installed, doing
+//! nothing, for the rest of the process's life: a tick that is already on its
+//! way must find a handler, and taking one away while ticks are in flight is
+//! not safe on macOS. Slow system
 //! calls that are not restartable can return `EINTR` more often, as under any
 //! signal-based profiler.
 
