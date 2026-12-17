@@ -109,7 +109,8 @@ fn seventy_thirty_split_is_reported_within_five_points() {
     assert!((cold - 30.0).abs() <= 5.0, "cold share {cold:.1}%");
     assert!(
         in_workload >= 90.0,
-        "only {in_workload:.1}% of samples are in the workload"
+        "only {in_workload:.1}% of samples are in the workload; the rest: {:#?}",
+        outside_workload(&profile)
     );
     // Unwinding works: the callers of the burn functions are on the stacks.
     assert!(
@@ -204,4 +205,26 @@ fn inert_without_url_or_key_or_when_off() {
         assert_eq!(probe.disabled_reason(), Some(reason));
         assert_eq!(probe.stats(), miatu_probe::Stats::default());
     }
+}
+
+/// The costliest stacks that pass through neither burn function, leaf first.
+fn outside_workload(profile: &support::pprof::Profile) -> Vec<(i64, String)> {
+    let mut stacks: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    for sample in &profile.samples {
+        let frames = profile.frames(sample);
+        if frames.iter().any(|f| f.name.contains("workload::burn_")) {
+            continue;
+        }
+        let stack: Vec<&str> = frames.iter().take(6).map(|f| f.name.as_str()).collect();
+        let shown = if stack.is_empty() {
+            "[no frame]".to_owned()
+        } else {
+            stack.join(" < ")
+        };
+        *stacks.entry(shown).or_default() += sample.values.first().copied().unwrap_or(0);
+    }
+    let mut ranked: Vec<(i64, String)> = stacks.into_iter().map(|(k, v)| (v, k)).collect();
+    ranked.sort_unstable_by(|a, b| b.cmp(a));
+    ranked.truncate(8);
+    ranked
 }
