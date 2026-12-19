@@ -35,6 +35,10 @@ impl Sampler {
     }
 }
 
+pub(crate) fn thread_key() -> usize {
+    0
+}
+
 pub(crate) fn process_cpu_nanos() -> Option<u64> {
     None
 }

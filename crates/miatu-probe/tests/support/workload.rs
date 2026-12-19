@@ -54,17 +54,47 @@ pub fn burn_for(threads: usize, duration: Duration) -> u64 {
     run(threads, move |_| Instant::now() >= deadline)
 }
 
+/// Runs rounds on the calling thread for `duration` under the operation `label`.
+pub fn burn_rounds_labelled(duration: Duration, label: &str) -> u64 {
+    let _op = miatu_probe::operation(label);
+    let deadline = Instant::now() + duration;
+    let mut state = 1;
+    let mut rounds = 0;
+    while Instant::now() < deadline {
+        state = round(state);
+        rounds += 1;
+    }
+    black_box(state);
+    rounds
+}
+
 /// Runs exactly `rounds` rounds on each of `threads` threads.
 pub fn burn_rounds(threads: usize, rounds: u64) -> u64 {
     run(threads, move |done| done >= rounds)
 }
 
+/// Like [`burn_for`], with worker `i` labelled `labels[i % labels.len()]`.
+pub fn burn_for_labelled(threads: usize, duration: Duration, labels: &[String]) -> u64 {
+    let deadline = Instant::now() + duration;
+    run_labelled(threads, labels, move |_| Instant::now() >= deadline)
+}
+
 fn run(threads: usize, finished: impl Fn(u64) -> bool + Send + Sync) -> u64 {
+    run_labelled(threads, &[], finished)
+}
+
+fn run_labelled(
+    threads: usize,
+    labels: &[String],
+    finished: impl Fn(u64) -> bool + Send + Sync,
+) -> u64 {
     let finished = &finished;
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|seed| {
+                let label = (!labels.is_empty()).then(|| labels[seed % labels.len()].clone());
                 scope.spawn(move || {
+                    let _op = label.as_deref().map(miatu_probe::operation);
                     let mut state = seed as u64 + 1;
                     let mut rounds = 0;
                     while !finished(rounds) {

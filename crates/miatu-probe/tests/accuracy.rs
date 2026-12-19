@@ -157,6 +157,41 @@ fn seventy_thirty_split_is_reported_within_five_points() {
 }
 
 #[test]
+fn a_labelled_thread_is_reported_under_its_operation() {
+    let _guard = ONE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    let sink = MemorySink::new();
+    let config = Config::new()
+        .hz(HZ)
+        .period(Duration::from_secs(3600))
+        .quiet(true);
+    let probe = miatu_probe::start_with_sink(config, sink.clone()).unwrap();
+    if support::skipped_under_emulation(&probe) {
+        return;
+    }
+    let labelled = std::thread::spawn(|| {
+        let _op = miatu_probe::operation("GET /hot");
+        workload::burn_for(1, Duration::from_secs(2));
+    });
+    // `burn_for` runs its rounds on a thread of its own: label inside it.
+    labelled.join().unwrap();
+    std::thread::spawn(|| workload::burn_rounds_labelled(Duration::from_secs(2), "GET /labelled"))
+        .join()
+        .unwrap();
+    workload::burn_for(1, Duration::from_secs(1));
+    probe.stop();
+
+    let profile = pprof::decode_gzipped(&sink.take().pop().unwrap());
+    let labelled = profile.total_for_operation("GET /labelled") as f64;
+    let plain = profile.total_for_operation("") as f64;
+    let share = 100.0 * labelled / (labelled + plain);
+    println!("labelled={labelled:.0} unlabelled={plain:.0} share={share:.1}%");
+    // Two seconds labelled against three unlabelled (the guard on the
+    // spawning thread does not reach `burn_for`'s own worker).
+    assert!((share - 40.0).abs() <= 8.0, "labelled share {share:.1}%");
+    assert_eq!(profile.total_for_operation("GET /hot"), 0);
+}
+
+#[test]
 fn profile_for_returns_one_profile_without_a_network() {
     let _guard = ONE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
     let worker = std::thread::spawn(|| workload::burn_for(1, Duration::from_millis(1500)));

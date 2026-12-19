@@ -8,6 +8,7 @@ import type {
   PprofProfile,
   PprofSample,
 } from './pprof.js';
+import { EMPTY_TIMELINE, operationAt, operationName, type Timeline } from './operations.js';
 import type { FramePosition } from './sources.js';
 
 export interface CpuCallFrame {
@@ -51,6 +52,8 @@ export interface ConvertOptions {
   readonly frames: FrameLocator;
   /** Frames from scripts under this URL prefix are the probe itself. */
   readonly ownUrlPrefix?: string;
+  /** Operation labels over the window ([`withOperation`]). */
+  readonly timeline?: Timeline;
 }
 
 export interface ConvertedProfile {
@@ -121,11 +124,17 @@ interface Weight {
   micros: number;
 }
 
-function weighSamples(profile: CpuProfile, intervalMicros: number): Map<number, Weight> {
+/** Sample weights by node, then by operation id (0: none). */
+function weighSamples(
+  profile: CpuProfile,
+  intervalMicros: number,
+  timeline: Timeline,
+): Map<number, Map<number, Weight>> {
   const samples = profile.samples ?? [];
   const deltas = profile.timeDeltas ?? [];
   const maxDelta = intervalMicros * MAX_DELTA_INTERVALS;
-  const weights = new Map<number, Weight>();
+  const weights = new Map<number, Map<number, Weight>>();
+  const labelled = timeline !== EMPTY_TIMELINE;
   let elapsed = 0;
   for (let index = 0; index < samples.length; index++) {
     elapsed += deltas[index] ?? 0;
@@ -134,14 +143,33 @@ function weighSamples(profile: CpuProfile, intervalMicros: number): Map<number, 
     // A sample stands for the time until the next one; the last, until the profile ends.
     const until = index + 1 < samples.length ? deltas[index + 1] : profile.endTime - profile.startTime - elapsed;
     const micros = until === undefined || until <= 0 ? intervalMicros : Math.min(until, maxDelta);
-    const weight = weights.get(nodeId);
-    if (weight === undefined) weights.set(nodeId, { count: 1, micros });
+    const operation = labelled ? operationAt(timeline, profile.startTime + elapsed) : 0;
+    let byOperation = weights.get(nodeId);
+    if (byOperation === undefined) {
+      byOperation = new Map();
+      weights.set(nodeId, byOperation);
+    }
+    const weight = byOperation.get(operation);
+    if (weight === undefined) byOperation.set(operation, { count: 1, micros });
     else {
       weight.count++;
       weight.micros += micros;
     }
   }
   return weights;
+}
+
+const labelCache = new Map<number, readonly PprofLabel[]>();
+
+function labelsFor(operation: number): readonly PprofLabel[] {
+  if (operation === 0) return MAIN_THREAD_LABELS;
+  let labels = labelCache.get(operation);
+  if (labels === undefined) {
+    const name = operationName(operation);
+    labels = name === undefined ? MAIN_THREAD_LABELS : [...MAIN_THREAD_LABELS, { key: 'operation', value: name }];
+    labelCache.set(operation, labels);
+  }
+  return labels;
 }
 
 export function convertProfile(options: ConvertOptions): ConvertedProfile {
@@ -181,18 +209,29 @@ export function convertProfile(options: ConvertOptions): ConvertedProfile {
 
   const samples: PprofSample[] = [];
   let kept = 0;
-  const emit = (locationIds: readonly number[], count: number, micros: number): void => {
+  const emit = (
+    locationIds: readonly number[],
+    count: number,
+    micros: number,
+    labels: readonly PprofLabel[] = MAIN_THREAD_LABELS,
+  ): void => {
     if (count === 0 && micros === 0) return;
     samples.push({
       locationIds,
       values: [count, micros * NANOS_PER_MICRO],
-      labels: MAIN_THREAD_LABELS,
+      labels,
     });
   };
 
   const own: Weight = { count: 0, micros: 0 };
 
-  for (const [nodeId, weight] of weighSamples(profile, intervalMicros)) {
+  const weighed: Array<[number, number, Weight]> = [];
+  for (const [nodeId, byOperation] of weighSamples(profile, intervalMicros, options.timeline ?? EMPTY_TIMELINE)) {
+    for (const [operation, weight] of byOperation) weighed.push([nodeId, operation, weight]);
+  }
+
+  for (const [nodeId, operation, weight] of weighed) {
+    const labels = labelsFor(operation);
     const leaf = nodes.get(nodeId);
     if (leaf === undefined) continue;
     if (leaf.callFrame.functionName === IDLE_FRAME_NAME && leaf.callFrame.url === '') continue;
@@ -242,10 +281,10 @@ export function convertProfile(options: ConvertOptions): ConvertedProfile {
         if (sampled.filename === position.filename && sampled.line >= position.line) line = sampled.line;
       }
       const leafLocation = tables.location(name, position.filename, position.line, line);
-      emit([leafLocation, ...callers], counts[index] ?? 0, micros[index] ?? 0);
+      emit([leafLocation, ...callers], counts[index] ?? 0, micros[index] ?? 0, labels);
     });
     const startLocation = tables.location(name, position.filename, position.line, position.line);
-    emit([startLocation, ...callers], counts[ticks.length] ?? 0, micros[ticks.length] ?? 0);
+    emit([startLocation, ...callers], counts[ticks.length] ?? 0, micros[ticks.length] ?? 0, labels);
   }
 
   if (own.count > 0) {

@@ -54,7 +54,9 @@ The pprof message:
   and the return address minus one for every other frame. Mappings carry no
   `build_id` yet, so the server cannot symbolise them later.
 - Sample labels (string): `thread`, `trace_id`, `span_id`, `operation`. All
-  optional. No other label is stored.
+  optional. No other label is stored. `operation` names the request or job
+  the sample ran under (see "Request labels" below); the server filters every
+  view by it.
 - At most 16 MiB after gunzip, at most 512 frames per stack.
 - A window with no samples is not sent.
 
@@ -70,6 +72,32 @@ Answers:
 | 3xx | | drops: a redirect is never followed, so the key goes nowhere else |
 
 A batch sent twice is stored once: the server keeps a digest of each body.
+
+## Request labels
+
+A sample's `operation` label is the outermost operation the sampled thread was
+in. Names are free text up to 200 characters; a process keeps at most 4,096
+distinct names and labels the rest `(other)`. Use route templates
+(`GET /jobs/:id`), never raw paths or anything carrying request data.
+
+- **Rust**: `miatu_probe::operation("GET /jobs")` returns a guard that labels
+  the calling thread until it is dropped. With the `tracing` feature,
+  `miatu_probe::OperationLayer` does it for spans: the outermost entered span
+  labels the thread, by its `operation` or `otel.name` field, else its name
+  (`OperationLayer::new().fields_only()` skips spans without the field). A
+  span follows its future across threads, so the label does too. The signal
+  handler reads the label with atomic loads from a fixed table keyed by
+  `pthread_self()`; it never touches a thread-local. At most 1,024 threads
+  can hold a label at once; a thread that finds no slot is unlabelled.
+- **Node**: `withOperation(name, fn)` runs `fn` in an `AsyncLocalStorage`
+  context. An `async_hooks` hook, installed on the first call, notes on a
+  timeline every time the main thread starts or ends a callback of another
+  operation; each sample takes the operation in force at its timestamp (V8
+  and `process.hrtime` share one clock). Best effort: work a labelled
+  callback schedules inherits its label; code between callbacks, and timers
+  set outside any operation, are unlabelled. The hook costs a few hundred
+  nanoseconds per callback once installed. In the tests, 600 ms of labelled
+  work in a 1 s window is reported as 60% ± 12 points.
 
 ## Probe configuration
 

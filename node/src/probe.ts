@@ -12,6 +12,7 @@ import {
   type ProbeOptions,
 } from './config.js';
 import { convertProfile, scriptUrls, type CpuProfile } from './convert.js';
+import { startRecording, stopRecording, takeTimeline, type Timeline } from './operations.js';
 import { encodeProfile } from './pprof.js';
 import { startInspectorProfiler, type CpuProfiler, type RotationMode } from './profiler.js';
 import { HttpSink, type ProfileSink } from './sink.js';
@@ -112,6 +113,7 @@ async function buildProfile(
   startEpochMs: number,
   intervalMicros: number,
   sources: SourceResolver,
+  timeline: Timeline,
 ): Promise<BuiltProfile | undefined> {
   await sources.prepare(scriptUrls(profile));
   const converted = convertProfile({
@@ -120,6 +122,7 @@ async function buildProfile(
     intervalMicros,
     frames: sources,
     ownUrlPrefix: OWN_URL_PREFIX,
+    timeline,
   });
   if (converted.samples === 0) return { body: new Uint8Array(0), samples: 0 };
   const encoded = encodeProfile(converted.pprof);
@@ -216,6 +219,7 @@ class RunningProbe implements ProbeHandle {
         await this.rotate(true);
         await this.sink.flush(FLUSH_TIMEOUT_MS);
       } finally {
+        stopRecording();
         this.profiler?.close();
         this.profiler = undefined;
         this.onStopped();
@@ -236,6 +240,7 @@ class RunningProbe implements ProbeHandle {
   private begin(): void {
     try {
       this.profiler = startInspectorProfiler(this.config.intervalMicros);
+      startRecording();
       this.rotation = this.profiler.mode;
       this.windowStartMs = Date.now();
     } catch (error) {
@@ -270,9 +275,10 @@ class RunningProbe implements ProbeHandle {
     if (profiler === undefined) return;
     const startEpochMs = this.windowStartMs;
     const profile = final ? profiler.stop() : profiler.rotate();
+    const timeline = takeTimeline();
     this.windowStartMs = Date.now();
 
-    const built = await buildProfile(profile, startEpochMs, this.config.intervalMicros, this.sources);
+    const built = await buildProfile(profile, startEpochMs, this.config.intervalMicros, this.sources, timeline);
     if (built === undefined) {
       this.droppedHere++;
       this.log('too-large', 'a profile over 16 MiB was dropped');
@@ -331,9 +337,12 @@ export async function profileFor(ms: number, options: ProfileForOptions = {}): P
   const intervalMicros = Math.round(MICROS_PER_SECOND / (options.hz ?? DEFAULT_HZ));
   const startEpochMs = Date.now();
   const profiler = startInspectorProfiler(intervalMicros);
+  const recordingHere = current === undefined;
+  if (recordingHere) startRecording();
   try {
     await new Promise<void>((resolve) => setTimeout(resolve, ms));
     const profile = profiler.stop();
+    const timeline = recordingHere ? takeTimeline() : undefined;
     const sources = new SourceResolver({ root: findRepositoryRoot(process.cwd()) });
     await sources.prepare(scriptUrls(profile));
     const { pprof } = convertProfile({
@@ -342,9 +351,11 @@ export async function profileFor(ms: number, options: ProfileForOptions = {}): P
       intervalMicros,
       frames: sources,
       ownUrlPrefix: OWN_URL_PREFIX,
+      ...(timeline === undefined ? {} : { timeline }),
     });
     return await gzipAsync(encodeProfile(pprof));
   } finally {
+    if (recordingHere) stopRecording();
     profiler.close();
   }
 }

@@ -53,6 +53,9 @@
 mod collector;
 mod config;
 mod http;
+mod labels;
+#[cfg(feature = "tracing")]
+mod layer;
 mod pprof;
 mod ring;
 #[cfg(all(
@@ -79,6 +82,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub use config::Config;
+pub use labels::{OperationGuard, operation};
+#[cfg(feature = "tracing")]
+pub use layer::OperationLayer;
 pub use stats::Stats;
 pub use upload::{Delivery, MemorySink, Sink};
 

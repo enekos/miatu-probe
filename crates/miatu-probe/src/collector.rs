@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::pprof::Window;
+use crate::pprof::{Stack, Window};
 use crate::ring::MAX_DEPTH;
 use crate::sampler::{self, Sampler};
 use crate::stackmap;
@@ -39,30 +39,46 @@ pub(crate) fn effective_period(nominal: u64, cpu_nanos: Option<u64>, ticks: u64)
     }
 }
 
+/// Distinct stacks of a window, per operation label (0: none).
 #[derive(Debug, Default)]
 pub(crate) struct Aggregator {
-    stacks: HashMap<Box<[usize]>, u64>,
+    stacks: HashMap<u64, HashMap<Box<[usize]>, u64>>,
+    distinct: usize,
     words: usize,
 }
 
 impl Aggregator {
     /// Counts one sample; `false` when the window is full and the stack is new.
-    pub(crate) fn add(&mut self, frames: &[usize]) -> bool {
-        if let Some(count) = self.stacks.get_mut(frames) {
+    pub(crate) fn add(&mut self, frames: &[usize], operation: u64) -> bool {
+        let full =
+            self.distinct >= MAX_WINDOW_STACKS || self.words + frames.len() > MAX_WINDOW_WORDS;
+        let stacks = self.stacks.entry(operation).or_default();
+        if let Some(count) = stacks.get_mut(frames) {
             *count += 1;
             return true;
         }
-        if self.stacks.len() >= MAX_WINDOW_STACKS || self.words + frames.len() > MAX_WINDOW_WORDS {
+        if full {
             return false;
         }
         self.words += frames.len();
-        self.stacks.insert(frames.into(), 1);
+        self.distinct += 1;
+        stacks.insert(frames.into(), 1);
         true
     }
 
-    pub(crate) fn take(&mut self) -> Vec<(Box<[usize]>, u64)> {
+    pub(crate) fn take(&mut self) -> Vec<Stack> {
         self.words = 0;
-        self.stacks.drain().collect()
+        self.distinct = 0;
+        self.stacks
+            .drain()
+            .flat_map(|(operation, stacks)| {
+                stacks.into_iter().map(move |(frames, count)| Stack {
+                    frames,
+                    operation,
+                    count,
+                })
+            })
+            .collect()
     }
 }
 
@@ -97,8 +113,8 @@ impl Collector {
             }
 
             let mut overflow = 0;
-            self.sampler.drain(&mut scratch, |frames, _span| {
-                if !aggregator.add(frames) {
+            self.sampler.drain(&mut scratch, |frames, operation| {
+                if !aggregator.add(frames, operation) {
                     overflow += 1;
                 }
             });
@@ -184,16 +200,22 @@ mod tests {
     #[test]
     fn identical_stacks_are_counted_together() {
         let mut aggregator = Aggregator::default();
-        assert!(aggregator.add(&[1, 2, 3]));
-        assert!(aggregator.add(&[1, 2, 3]));
-        assert!(aggregator.add(&[1, 2]));
-        let mut stacks = aggregator.take();
+        assert!(aggregator.add(&[1, 2, 3], 0));
+        assert!(aggregator.add(&[1, 2, 3], 0));
+        assert!(aggregator.add(&[1, 2], 0));
+        assert!(aggregator.add(&[1, 2], 7));
+        let mut stacks: Vec<(u64, Vec<usize>, u64)> = aggregator
+            .take()
+            .into_iter()
+            .map(|s| (s.operation, s.frames.into_vec(), s.count))
+            .collect();
         stacks.sort();
         assert_eq!(
             stacks,
             vec![
-                (vec![1, 2].into_boxed_slice(), 1),
-                (vec![1, 2, 3].into_boxed_slice(), 2)
+                (0, vec![1, 2], 1),
+                (0, vec![1, 2, 3], 2),
+                (7, vec![1, 2], 1)
             ]
         );
         assert!(aggregator.take().is_empty());
@@ -207,7 +229,7 @@ mod tests {
         for i in 0..MAX_WINDOW_WORDS {
             let mut stack = deep.clone();
             stack[0] = i;
-            if !aggregator.add(&stack) {
+            if !aggregator.add(&stack, 0) {
                 break;
             }
             accepted += 1;
@@ -215,9 +237,9 @@ mod tests {
         assert_eq!(accepted, MAX_WINDOW_WORDS / MAX_DEPTH);
         let mut known = deep.clone();
         known[0] = 0;
-        assert!(aggregator.add(&known));
-        assert!(!aggregator.add(&[usize::MAX]));
+        assert!(aggregator.add(&known, 0));
+        assert!(!aggregator.add(&[usize::MAX], 0));
         assert_eq!(aggregator.take().len(), accepted);
-        assert!(aggregator.add(&[usize::MAX]));
+        assert!(aggregator.add(&[usize::MAX], 0));
     }
 }

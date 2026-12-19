@@ -7,7 +7,8 @@
 //! therefore allocates nothing, takes no lock, performs no std I/O, and uses
 //! no thread-local of its own; `errno` is saved and restored. Everything it
 //! writes is a static atomic: counters here and sample slots in
-//! [`crate::ring`].
+//! [`crate::ring`]. It reads the thread's request label from the table in
+//! [`crate::labels`], by `pthread_self()`, with atomic loads only.
 //!
 //! # Which memory the unwinder reads
 //!
@@ -293,6 +294,15 @@ fn page_size() -> usize {
         .unwrap_or(4096)
 }
 
+/// The calling thread's `pthread_self()` as a number; never 0 for a live
+/// thread. Async-signal-safe in practice on both targets: it reads the
+/// thread-pointer register.
+pub(crate) fn thread_key() -> usize {
+    // SAFETY: `pthread_self` has no preconditions.
+    let me = unsafe { libc::pthread_self() };
+    me as usize
+}
+
 /// CPU time this process has used so far, all threads, in nanoseconds.
 pub(crate) fn process_cpu_nanos() -> Option<u64> {
     let mut now = libc::timespec {
@@ -378,8 +388,7 @@ fn record(context: *mut c_void) {
     if depth >= MAX_DEPTH {
         DEPTH_CAPPED.fetch_add(1, Ordering::Relaxed);
     }
-    // No span id yet: a later version reads it from a thread-local atomic here.
-    slot.publish(depth, 0);
+    slot.publish(depth, crate::labels::current_in_handler());
     TAKEN.fetch_add(1, Ordering::Relaxed);
 }
 

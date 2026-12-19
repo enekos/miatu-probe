@@ -15,8 +15,17 @@ pub(crate) struct Window {
     pub(crate) duration: Duration,
     /// Nanoseconds of CPU one sample stands for, as measured for this window.
     pub(crate) period_nanos: u64,
-    /// Frames leaf first: the interrupted program counter, then return addresses.
-    pub(crate) stacks: Vec<(Box<[usize]>, u64)>,
+    pub(crate) stacks: Vec<Stack>,
+}
+
+/// One distinct stack of a window and how often it was sampled.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Stack {
+    /// Leaf first: the interrupted program counter, then return addresses.
+    pub(crate) frames: Box<[usize]>,
+    /// The request label's id ([`crate::labels`]); 0 for none.
+    pub(crate) operation: u64,
+    pub(crate) count: u64,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -43,6 +52,8 @@ pub(crate) struct ValueType {
 pub(crate) struct Sample {
     pub(crate) location_ids: Vec<u64>,
     pub(crate) values: Vec<i64>,
+    /// (key, value) string-table indices.
+    pub(crate) labels: Vec<(i64, i64)>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -150,7 +161,14 @@ pub(crate) fn build(
     let mut mapping_ids: HashMap<usize, u64> = HashMap::new();
     let mut catch_all: Option<u64> = None;
 
-    for (stack, count) in &window.stacks {
+    let operation_key = strings.intern("operation");
+    let mut operation_names: HashMap<u64, Option<i64>> = HashMap::new();
+    for Stack {
+        frames: stack,
+        operation,
+        count,
+    } in &window.stacks
+    {
         let mut ids = Vec::with_capacity(stack.len());
         for (index, frame) in stack.iter().enumerate() {
             let address = lookup_address(*frame, index);
@@ -225,9 +243,15 @@ pub(crate) fn build(
             ids.push(id);
         }
         let count = to_i64(*count);
+        let label = *operation_names
+            .entry(*operation)
+            .or_insert_with(|| crate::labels::name(*operation).map(|name| strings.intern(&name)));
         profile.samples.push(Sample {
             location_ids: ids,
             values: vec![count, count.saturating_mul(profile.period)],
+            labels: label
+                .map(|value| vec![(operation_key, value)])
+                .unwrap_or_default(),
         });
     }
 
@@ -317,6 +341,12 @@ impl Profile {
             e.message(2, |m| {
                 m.packed(1, sample.location_ids.iter().copied());
                 m.packed(2, sample.values.iter().map(|v| v.cast_unsigned()));
+                for (key, value) in &sample.labels {
+                    m.message(3, |l| {
+                        l.int(1, *key);
+                        l.int(2, *value);
+                    });
+                }
             });
         }
         for mapping in &self.mappings {
@@ -384,6 +414,37 @@ mod tests {
         );
     }
 
+    fn stack(frames: &[usize], operation: u64, count: u64) -> Stack {
+        Stack {
+            frames: frames.into(),
+            operation,
+            count,
+        }
+    }
+
+    #[test]
+    fn a_labelled_stack_carries_its_operation() {
+        let id = crate::labels::intern("pprof-test GET /jobs");
+        let window = Window {
+            start: SystemTime::UNIX_EPOCH,
+            duration: Duration::from_secs(1),
+            period_nanos: 1,
+            stacks: vec![stack(&[0x5000], id, 2), stack(&[0x5000], 0, 1)],
+        };
+        let profile = build(&window, |_| Vec::new().into(), &[], "/bin/app");
+        let text = |index: i64| profile.strings[usize::try_from(index).unwrap()].as_str();
+        let labels: Vec<Vec<(&str, &str)>> = profile
+            .samples
+            .iter()
+            .map(|s| s.labels.iter().map(|(k, v)| (text(*k), text(*v))).collect())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![vec![("operation", "pprof-test GET /jobs")], vec![]]
+        );
+        assert!(String::from_utf8_lossy(&profile.encode()).contains("pprof-test GET /jobs"));
+    }
+
     fn frame(name: &str, file: Option<&str>, line: u32) -> Frame {
         Frame {
             name: name.to_owned(),
@@ -399,8 +460,8 @@ mod tests {
             duration: Duration::from_secs(2),
             period_nanos: 10_000_000,
             stacks: vec![
-                (vec![0x1000, 0x2001, 0x9001].into_boxed_slice(), 3),
-                (vec![0x2000, 0x9001].into_boxed_slice(), 1),
+                stack(&[0x1000, 0x2001, 0x9001], 0, 3),
+                stack(&[0x2000, 0x9001], 0, 1),
             ],
         };
         let images = [Image {
@@ -459,7 +520,7 @@ mod tests {
             start: SystemTime::UNIX_EPOCH,
             duration: Duration::from_secs(1),
             period_nanos: 1,
-            stacks: vec![(vec![0x5000, 0x6000].into_boxed_slice(), 1)],
+            stacks: vec![stack(&[0x5000, 0x6000], 0, 1)],
         };
         let profile = build(&window, |_| Vec::new().into(), &[], "/bin/app");
         assert_eq!(profile.mappings.len(), 1);
