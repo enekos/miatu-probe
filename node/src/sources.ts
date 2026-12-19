@@ -46,6 +46,7 @@ interface Script {
   readonly map?: SourceMap;
   readonly mapDirectory?: string;
   readonly lineCount?: number;
+  readonly debugId?: string;
   readonly positions: Map<string, FramePosition>;
 }
 
@@ -117,6 +118,18 @@ export function originalDisplayPath(
   return displayPath(path.resolve(mapDirectory, rooted), root);
 }
 
+const DEBUG_ID_MARKER = '//# debugId=';
+const DEBUG_ID = /^[0-9a-fA-F-]{8,64}/;
+
+/** The `//# debugId=…` comment a bundler leaves at the end of a script. */
+export function readDebugId(script: Buffer): string | undefined {
+  const marker = script.lastIndexOf(DEBUG_ID_MARKER);
+  if (marker < 0) return undefined;
+  const start = marker + DEBUG_ID_MARKER.length;
+  const match = DEBUG_ID.exec(script.toString('latin1', start, start + 64));
+  return match?.[0].toLowerCase();
+}
+
 export class SourceResolver {
   private readonly root: string;
   private readonly maxMapBytes: number;
@@ -178,6 +191,14 @@ export class SourceResolver {
     return position;
   }
 
+  /** The script's path as frames show it and its debug id, when known. */
+  script(url: string): { filename: string; debugId?: string } | undefined {
+    const script = this.scripts.get(url);
+    if (script === undefined) return undefined;
+    const debugId = script.debugId ?? script.map?.debugId;
+    return debugId === undefined ? { filename: script.filename } : { filename: script.filename, debugId };
+  }
+
   /** Lines in the script file, when it was read. */
   lineCount(url: string): number | undefined {
     return this.scripts.get(url)?.lineCount;
@@ -196,7 +217,10 @@ export class SourceResolver {
       const read = await this.readScript(scriptPath);
       if (read === undefined) return { filename, positions };
       lineCount = read.lineCount;
-      if (read.map === undefined) return { filename, lineCount, positions };
+      const debugId = read.debugId;
+      if (read.map === undefined) {
+        return debugId === undefined ? { filename, lineCount, positions } : { filename, lineCount, debugId, positions };
+      }
       const map = SourceMap.parse(read.map.json);
       if (this.mapBytes + map.byteSize > this.mapCacheBytes) {
         this.mapsFailed++;
@@ -204,7 +228,14 @@ export class SourceResolver {
       }
       this.mapBytes += map.byteSize;
       this.mapsLoaded++;
-      return { filename, map, mapDirectory: read.map.directory, lineCount, positions };
+      return {
+        filename,
+        map,
+        mapDirectory: read.map.directory,
+        lineCount,
+        ...(debugId === undefined ? {} : { debugId }),
+        positions,
+      };
     } catch {
       this.mapsFailed++;
       return lineCount === undefined ? { filename, positions } : { filename, lineCount, positions };
@@ -213,14 +244,19 @@ export class SourceResolver {
 
   private async readScript(
     scriptPath: string,
-  ): Promise<{ lineCount: number; map?: { json: string; directory: string } } | undefined> {
+  ): Promise<{ lineCount: number; debugId?: string; map?: { json: string; directory: string } } | undefined> {
     const info = await stat(scriptPath);
     if (!info.isFile() || info.size > this.maxScriptBytes) return undefined;
     const script = await readFile(scriptPath);
     let lineCount = 1;
     for (let index = script.indexOf(NEWLINE); index >= 0; index = script.indexOf(NEWLINE, index + 1)) lineCount++;
+    const debugId = readDebugId(script);
     const map = await this.readMap(script, scriptPath);
-    return map === undefined ? { lineCount } : { lineCount, map };
+    return {
+      lineCount,
+      ...(debugId === undefined ? {} : { debugId }),
+      ...(map === undefined ? {} : { map }),
+    };
   }
 
   private async readMap(

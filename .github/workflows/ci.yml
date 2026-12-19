@@ -81,3 +81,53 @@ jobs:
       - run: npm install --global pnpm@10
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
+
+  # Budgets in docs/budgets.md. Shared runners are noisy: medians of
+  # alternating runs, and budgets with room for that noise.
+  budgets:
+    name: budgets ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --global pnpm@10
+      - name: rust overhead, 99 Hz
+        run: cargo run --release --example overhead -- --pairs 7 --rounds 300 --budget 3
+      - name: rust soak, server refusing
+        run: cargo run --release --example soak -- --seconds 60 --mode refused --growth-mib 24
+      - name: rust soak, server silent
+        run: cargo run --release --example soak -- --seconds 60 --mode silent --growth-mib 24
+      - working-directory: node
+        run: pnpm install --frozen-lockfile && pnpm build
+      - name: node overhead, default configuration
+        working-directory: node
+        run: node scripts/overhead.mjs 7 --quick --budget=5
+      - name: node soak, server silent
+        working-directory: node
+        run: node scripts/soak.mjs --seconds=60 --mode=silent --growth-mib=16
+      - name: node soak, server refusing
+        working-directory: node
+        run: node scripts/soak.mjs --seconds=60 --mode=refused --growth-mib=16
+
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --global pnpm@10
+      # Dry runs only: nothing is published from CI.
+      - run: cargo publish --dry-run -p miatu-probe
+      - working-directory: node
+        run: pnpm install --frozen-lockfile && npm pack --dry-run

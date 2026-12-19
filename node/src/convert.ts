@@ -5,9 +5,11 @@ import type {
   PprofFunction,
   PprofLabel,
   PprofLocation,
+  PprofMapping,
   PprofProfile,
   PprofSample,
 } from './pprof.js';
+import { EMPTY_TIMELINE, operationAt, operationName, type Timeline } from './operations.js';
 import type { FramePosition } from './sources.js';
 
 export interface CpuCallFrame {
@@ -41,6 +43,8 @@ export interface FrameLocator {
   position(url: string, line: number, column?: number): FramePosition;
   /** Lines in the script, when known. */
   lineCount(url: string): number | undefined;
+  /** The script as a pprof mapping: its path and its source map's debug id. */
+  script?(url: string): { readonly filename: string; readonly debugId?: string } | undefined;
 }
 
 export interface ConvertOptions {
@@ -51,6 +55,14 @@ export interface ConvertOptions {
   readonly frames: FrameLocator;
   /** Frames from scripts under this URL prefix are the probe itself. */
   readonly ownUrlPrefix?: string;
+  /** Operation labels over the window ([`withOperation`]). */
+  readonly timeline?: Timeline;
+  /**
+   * Instead of CPU time, a `loop_delay_time` profile: the event-loop delay
+   * measured over the window (`lagMicros`), spread over the stacks of the
+   * synchronous stretches of at least `blockingMicros` that caused it.
+   */
+  readonly loopDelay?: { readonly lagMicros: number; readonly blockingMicros: number };
 }
 
 export interface ConvertedProfile {
@@ -62,6 +74,8 @@ export interface ConvertedProfile {
 export const MAX_STACK_FRAMES = 512;
 export const PROBE_FRAME_NAME = '(miatu probe)';
 const IDLE_FRAME_NAME = '(idle)';
+/** The frame of event-loop delay that no blocking stretch of the CPU profile explains. */
+export const LOOP_DELAY_FRAME_NAME = '(event loop delay)';
 const ROOT_FRAME_NAME = '(root)';
 const ANONYMOUS_FRAME_NAME = '(anonymous)';
 const MAX_DELTA_INTERVALS = 10;
@@ -91,13 +105,29 @@ export function apportion(total: number, weights: readonly number[]): number[] {
   return shares;
 }
 
-class Tables {
+export class Tables {
   readonly functions: PprofFunction[] = [];
   readonly locations: PprofLocation[] = [];
+  readonly mappings: PprofMapping[] = [];
   private readonly functionIds = new Map<string, number>();
   private readonly locationIds = new Map<string, number>();
+  private readonly mappingIds = new Map<string, number>();
 
-  location(name: string, filename: string, startLine: number, line: number): number {
+  constructor(private readonly frames?: FrameLocator) {}
+
+  /** The mapping of a script URL; 0 for frames of no script. */
+  mapping(url: string): number {
+    if (url === '') return 0;
+    const known = this.mappingIds.get(url);
+    if (known !== undefined) return known;
+    const script = this.frames?.script?.(url);
+    const id = this.mappings.length + 1;
+    this.mappings.push({ id, filename: script?.filename ?? url, buildId: script?.debugId ?? '' });
+    this.mappingIds.set(url, id);
+    return id;
+  }
+
+  location(name: string, filename: string, startLine: number, line: number, mappingId = 0): number {
     const functionKey = `${name}\u0000${filename}\u0000${startLine}`;
     let functionId = this.functionIds.get(functionKey);
     if (functionId === undefined) {
@@ -109,7 +139,7 @@ class Tables {
     let locationId = this.locationIds.get(locationKey);
     if (locationId === undefined) {
       locationId = this.locations.length + 1;
-      this.locations.push({ id: locationId, lines: [{ functionId, line }] });
+      this.locations.push({ id: locationId, mappingId, lines: [{ functionId, line }] });
       this.locationIds.set(locationKey, locationId);
     }
     return locationId;
@@ -121,11 +151,42 @@ interface Weight {
   micros: number;
 }
 
-function weighSamples(profile: CpuProfile, intervalMicros: number): Map<number, Weight> {
+/** Sample weights by node, then by operation id (0: none). */
+function weighSamples(
+  profile: CpuProfile,
+  intervalMicros: number,
+  timeline: Timeline,
+  isIdle: (nodeId: number) => boolean,
+  blockingMicros?: number,
+): Map<number, Map<number, Weight>> {
   const samples = profile.samples ?? [];
   const deltas = profile.timeDeltas ?? [];
   const maxDelta = intervalMicros * MAX_DELTA_INTERVALS;
-  const weights = new Map<number, Weight>();
+  const weights = new Map<number, Map<number, Weight>>();
+  const labelled = timeline !== EMPTY_TIMELINE;
+  const add = (nodeId: number, operation: number, micros: number): void => {
+    let byOperation = weights.get(nodeId);
+    if (byOperation === undefined) {
+      byOperation = new Map();
+      weights.set(nodeId, byOperation);
+    }
+    const weight = byOperation.get(operation);
+    if (weight === undefined) byOperation.set(operation, { count: 1, micros });
+    else {
+      weight.count++;
+      weight.micros += micros;
+    }
+  };
+  // With `blockingMicros`, only runs of busy samples that long are kept.
+  let run: Array<[number, number, number]> = [];
+  let runMicros = 0;
+  const endRun = (): void => {
+    if (blockingMicros !== undefined && runMicros >= blockingMicros) {
+      for (const [nodeId, operation, micros] of run) add(nodeId, operation, micros);
+    }
+    run = [];
+    runMicros = 0;
+  };
   let elapsed = 0;
   for (let index = 0; index < samples.length; index++) {
     elapsed += deltas[index] ?? 0;
@@ -134,14 +195,29 @@ function weighSamples(profile: CpuProfile, intervalMicros: number): Map<number, 
     // A sample stands for the time until the next one; the last, until the profile ends.
     const until = index + 1 < samples.length ? deltas[index + 1] : profile.endTime - profile.startTime - elapsed;
     const micros = until === undefined || until <= 0 ? intervalMicros : Math.min(until, maxDelta);
-    const weight = weights.get(nodeId);
-    if (weight === undefined) weights.set(nodeId, { count: 1, micros });
+    const operation = labelled ? operationAt(timeline, profile.startTime + elapsed) : 0;
+    if (blockingMicros === undefined) add(nodeId, operation, micros);
+    else if (isIdle(nodeId)) endRun();
     else {
-      weight.count++;
-      weight.micros += micros;
+      run.push([nodeId, operation, micros]);
+      runMicros += micros;
     }
   }
+  endRun();
   return weights;
+}
+
+const labelCache = new Map<number, readonly PprofLabel[]>();
+
+function labelsFor(operation: number): readonly PprofLabel[] {
+  if (operation === 0) return MAIN_THREAD_LABELS;
+  let labels = labelCache.get(operation);
+  if (labels === undefined) {
+    const name = operationName(operation);
+    labels = name === undefined ? MAIN_THREAD_LABELS : [...MAIN_THREAD_LABELS, { key: 'operation', value: name }];
+    labelCache.set(operation, labels);
+  }
+  return labels;
 }
 
 export function convertProfile(options: ConvertOptions): ConvertedProfile {
@@ -153,7 +229,7 @@ export function convertProfile(options: ConvertOptions): ConvertedProfile {
     for (const child of node.children ?? []) parents.set(child, node.id);
   }
 
-  const tables = new Tables();
+  const tables = new Tables(frames);
   const frameLocations = new Map<number, number | undefined>();
   const isRoot = (node: CpuProfileNode): boolean =>
     !parents.has(node.id) && node.callFrame.functionName === ROOT_FRAME_NAME;
@@ -173,7 +249,13 @@ export function convertProfile(options: ConvertOptions): ConvertedProfile {
     let location: number | undefined;
     if (!isRoot(node)) {
       const position = start(node);
-      location = tables.location(functionName(node), position.filename, position.line, position.line);
+      location = tables.location(
+        functionName(node),
+        position.filename,
+        position.line,
+        position.line,
+        tables.mapping(node.callFrame.url),
+      );
     }
     frameLocations.set(node.id, location);
     return location;
@@ -181,18 +263,48 @@ export function convertProfile(options: ConvertOptions): ConvertedProfile {
 
   const samples: PprofSample[] = [];
   let kept = 0;
-  const emit = (locationIds: readonly number[], count: number, micros: number): void => {
+  const emit = (
+    locationIds: readonly number[],
+    count: number,
+    micros: number,
+    labels: readonly PprofLabel[] = MAIN_THREAD_LABELS,
+  ): void => {
     if (count === 0 && micros === 0) return;
     samples.push({
       locationIds,
       values: [count, micros * NANOS_PER_MICRO],
-      labels: MAIN_THREAD_LABELS,
+      labels,
     });
   };
 
   const own: Weight = { count: 0, micros: 0 };
 
-  for (const [nodeId, weight] of weighSamples(profile, intervalMicros)) {
+  const isIdleNode = (nodeId: number): boolean => {
+    const node = nodes.get(nodeId);
+    return node === undefined || (node.callFrame.functionName === IDLE_FRAME_NAME && node.callFrame.url === '');
+  };
+  const loopDelay = options.loopDelay;
+  const weighed: Array<[number, number, Weight]> = [];
+  for (const [nodeId, byOperation] of weighSamples(
+    profile,
+    intervalMicros,
+    options.timeline ?? EMPTY_TIMELINE,
+    isIdleNode,
+    loopDelay?.blockingMicros,
+  )) {
+    for (const [operation, weight] of byOperation) weighed.push([nodeId, operation, weight]);
+  }
+  if (loopDelay !== undefined) {
+    // The blocking stretches carry the delay the loop measured, in proportion.
+    const blocked = weighed.reduce((total, [, , weight]) => total + weight.micros, 0);
+    if (blocked > 0) {
+      const scale = loopDelay.lagMicros / blocked;
+      for (const [, , weight] of weighed) weight.micros = Math.round(weight.micros * scale);
+    }
+  }
+
+  for (const [nodeId, operation, weight] of weighed) {
+    const labels = labelsFor(operation);
     const leaf = nodes.get(nodeId);
     if (leaf === undefined) continue;
     if (leaf.callFrame.functionName === IDLE_FRAME_NAME && leaf.callFrame.url === '') continue;
@@ -241,30 +353,36 @@ export function convertProfile(options: ConvertOptions): ConvertedProfile {
         const sampled = frames.position(url, generatedLine, generatedLine === lineNumber ? columnNumber : undefined);
         if (sampled.filename === position.filename && sampled.line >= position.line) line = sampled.line;
       }
-      const leafLocation = tables.location(name, position.filename, position.line, line);
-      emit([leafLocation, ...callers], counts[index] ?? 0, micros[index] ?? 0);
+      const leafLocation = tables.location(name, position.filename, position.line, line, tables.mapping(url));
+      emit([leafLocation, ...callers], counts[index] ?? 0, micros[index] ?? 0, labels);
     });
-    const startLocation = tables.location(name, position.filename, position.line, position.line);
-    emit([startLocation, ...callers], counts[ticks.length] ?? 0, micros[ticks.length] ?? 0);
+    const startLocation = tables.location(name, position.filename, position.line, position.line, tables.mapping(url));
+    emit([startLocation, ...callers], counts[ticks.length] ?? 0, micros[ticks.length] ?? 0, labels);
   }
 
   if (own.count > 0) {
     emit([tables.location(PROBE_FRAME_NAME, '', 0, 0)], own.count, own.micros);
   }
+  if (loopDelay !== undefined && weighed.length === 0 && loopDelay.lagMicros > 0) {
+    emit([tables.location(LOOP_DELAY_FRAME_NAME, '', 0, 0)], 1, Math.round(loopDelay.lagMicros));
+    kept++;
+  }
 
+  const kind = loopDelay === undefined ? 'cpu' : 'loop_delay_time';
   return {
     samples: kept,
     pprof: {
       sampleTypes: [
         { type: 'samples', unit: 'count' },
-        { type: 'cpu', unit: 'nanoseconds' },
+        { type: kind, unit: 'nanoseconds' },
       ],
       samples,
       locations: tables.locations,
       functions: tables.functions,
+      mappings: tables.mappings,
       timeNanos: BigInt(Math.round(options.startEpochMs)) * 1_000_000n,
       durationNanos: BigInt(Math.max(Math.round(profile.endTime - profile.startTime), 0)) * 1000n,
-      periodType: { type: 'cpu', unit: 'nanoseconds' },
+      periodType: { type: kind, unit: 'nanoseconds' },
       period: intervalMicros * NANOS_PER_MICRO,
     },
   };

@@ -94,6 +94,8 @@ export function runNode(script: string, options: ChildOptions = {}): Promise<Chi
   for (const [name, value] of Object.entries(process.env)) {
     if (value !== undefined && !PROBE_VARIABLES.test(name) && name !== 'NODE_OPTIONS') env[name] = value;
   }
+  // CPU only unless a test asks for the other signals: they add a request each.
+  env['MIATU_PROFILE_SIGNALS'] = 'none';
   Object.assign(env, options.env);
   const started = performance.now();
   return new Promise((resolve, reject) => {

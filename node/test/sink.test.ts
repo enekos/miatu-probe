@@ -3,6 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { HttpSink, memorySink, type HttpSinkOptions, type ProfileBatch } from '../src/sink.js';
+import { exact } from '../src/probe.js';
 import { deadOrigin, fakeServer, type FakeServer } from './support.js';
 
 const GZIP_MAGIC = [0x1f, 0x8b];
@@ -107,7 +108,7 @@ for (const status of [400, 401, 403, 413]) {
       sink.push(batch('next window'));
       await until(() => sink.stats().uploadsOk === 1);
       assert.deepEqual(sink.stats(), { uploadsOk: 1, uploadsFailed: 1, dropped: 1, queued: 0, queuedBytes: 0 });
-      assert.deepEqual(logs, [`http-${status}`]);
+      assert.deepEqual(logs, [`http-${status}`, 'first-delivery']);
     } finally {
       await server.close();
     }
@@ -193,4 +194,14 @@ test('the memory sink keeps the newest batches', () => {
   sink.push(batch('c'));
   assert.equal(sink.batches.length, 2);
   assert.equal(sink.stats().dropped, 1);
+});
+
+test('a small gzipped profile does not keep the whole zlib output chunk alive', () => {
+  const gzipped = gzipSync(Buffer.from('tiny'));
+  assert.ok(gzipped.buffer.byteLength > 1024, 'zlib returns a view into a larger chunk');
+  const body = exact(gzipped);
+  assert.equal(body.buffer.byteLength, body.byteLength);
+  assert.deepEqual(Buffer.from(body), gzipped);
+  const whole = new Uint8Array(8);
+  assert.equal(exact(whole), whole);
 });

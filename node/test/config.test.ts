@@ -2,7 +2,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { defaultServiceName, profilesEndpoint, resolveConfig, type ProbeOptions } from '../src/config.js';
+import {
+  defaultServiceName,
+  gitRevision,
+  NO_GIT,
+  profilesEndpoint,
+  resolveConfig,
+  type ProbeOptions,
+} from '../src/config.js';
 import { memorySink } from '../src/sink.js';
 import { PROBE_VERSION } from '../src/version.js';
 import { BURN_SCRIPT, PACKAGE_ROOT } from './support.js';
@@ -121,4 +128,34 @@ test('the probe version matches the package manifest', () => {
   const manifest: unknown = JSON.parse(readFileSync(path.join(PACKAGE_ROOT, 'package.json'), 'utf8'));
   assert.ok(typeof manifest === 'object' && manifest !== null && 'version' in manifest);
   assert.equal(manifest.version, PROBE_VERSION);
+});
+
+test('revision, repository and project default from CI variables, then the checkout', () => {
+  const on = { MIATU_URL: 'http://127.0.0.1:1', MIATU_KEY: 'k' };
+  const fromCi = resolveConfig(
+    { ...on, GITHUB_SHA: 'a'.repeat(40), GITHUB_REPOSITORY: 'acme/api' },
+    {},
+    () => 'svc',
+    { revision: () => 'b'.repeat(40), origin: () => 'git@github.com:acme/other.git' },
+  );
+  assert.equal(fromCi.kind, 'on');
+  if (fromCi.kind !== 'on') return;
+  assert.equal(fromCi.config.identity.revision, 'a'.repeat(40));
+  assert.equal(fromCi.config.identity.repository, 'https://github.com/acme/api');
+  assert.equal(fromCi.config.identity.project, 'api');
+
+  const fromGit = resolveConfig(on, {}, () => 'svc', {
+    revision: () => 'b'.repeat(40),
+    origin: () => 'git@github.com:acme/other.git',
+  });
+  assert.equal(fromGit.kind === 'on' && fromGit.config.identity.revision, 'b'.repeat(40));
+  assert.equal(fromGit.kind === 'on' && fromGit.config.identity.project, 'other');
+
+  const explicit = resolveConfig({ ...on, MIATU_PROJECT: 'core', CIRCLE_SHA1: 'c1' }, {}, () => 'svc', NO_GIT);
+  assert.equal(explicit.kind === 'on' && explicit.config.identity.project, 'core');
+  assert.equal(explicit.kind === 'on' && explicit.config.identity.revision, 'c1');
+});
+
+test('this checkout is read without running git', () => {
+  assert.match(gitRevision(process.cwd()) ?? '', /^[0-9a-f]{40}$/);
 });

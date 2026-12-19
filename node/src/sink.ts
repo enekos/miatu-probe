@@ -6,6 +6,8 @@
 export interface ProfileBatch {
   /** Gzip-compressed pprof. */
   readonly body: Uint8Array;
+  /** The profile's kind: `cpu`, `loop_delay_time`, `gc_time`, `inuse_space`. */
+  readonly kind?: string;
   readonly startEpochMs: number;
   readonly durationMs: number;
   readonly samples: number;
@@ -144,6 +146,9 @@ export class HttpSink implements ProfileSink {
       this.dropped++;
       return;
     }
+    // A view into a larger buffer would keep all of it alive while queued.
+    const body = batch.body;
+    if (body.byteLength !== body.buffer.byteLength) batch = { ...batch, body: new Uint8Array(body) };
     this.queue.push({ batch, attempts: 0 });
     this.queuedBytes += batch.body.byteLength;
     while (this.queuedBytes > this.maxQueueBytes) this.dropOldest();
@@ -231,6 +236,7 @@ export class HttpSink implements ProfileSink {
 
     if (status !== undefined && status >= 200 && status < 300) {
       this.uploadsOk++;
+      if (this.uploadsOk === 1) this.log('first-delivery', 'first profile delivered');
       this.consecutiveFailures = 0;
       return { kind: 'done' };
     }

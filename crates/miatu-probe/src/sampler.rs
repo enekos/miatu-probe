@@ -1,5 +1,6 @@
 //! The CPU sampler: `SIGPROF` handler, frame-pointer unwinder and the libc
-//! calls around them. This is the only module of the crate with `unsafe`.
+//! calls around them. Apart from the read-only image walk in [`crate::buildid`],
+//! this is the only module of the crate with `unsafe`.
 //!
 //! # What the handler may do
 //!
@@ -7,7 +8,8 @@
 //! therefore allocates nothing, takes no lock, performs no std I/O, and uses
 //! no thread-local of its own; `errno` is saved and restored. Everything it
 //! writes is a static atomic: counters here and sample slots in
-//! [`crate::ring`].
+//! [`crate::ring`]. It reads the thread's request label from the table in
+//! [`crate::labels`], by `pthread_self()`, with atomic loads only.
 //!
 //! # Which memory the unwinder reads
 //!
@@ -86,27 +88,58 @@ pub(crate) struct Counts {
 #[derive(Debug)]
 pub(crate) struct Sampler {
     halted: bool,
+    #[cfg(target_os = "linux")]
+    wall: Option<wall::Timers>,
 }
 
 impl Sampler {
-    /// Installs the handler and arms `ITIMER_PROF` at `hz`.
+    /// Installs the handler and arms the timer at `hz`: `ITIMER_PROF` for
+    /// [`Clock::Cpu`], one `CLOCK_MONOTONIC` timer per thread for
+    /// [`Clock::Wall`] (Linux only; [`Sampler::refresh_threads`] keeps the set
+    /// of threads current).
     ///
     /// Refuses when a sampler is already running in this process, when
     /// `SIGPROF` already has a handler, or when the profiling timer is armed.
-    pub(crate) fn start(hz: u32) -> Result<Self, Disabled> {
+    pub(crate) fn start(hz: u32, clock: Clock) -> Result<Self, Disabled> {
+        if cfg!(not(target_os = "linux")) && clock == Clock::Wall {
+            return Err(Disabled::WallClockUnsupported);
+        }
         if RUNNING
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return Err(Disabled::AlreadyRunning);
         }
-        let mut sampler = Self { halted: false };
-        match arm(hz) {
-            Ok(()) => Ok(sampler),
+        let mut sampler = Self {
+            halted: false,
+            #[cfg(target_os = "linux")]
+            wall: None,
+        };
+        match arm(hz, clock) {
+            Ok(()) => {
+                #[cfg(target_os = "linux")]
+                if clock == Clock::Wall {
+                    let mut timers = wall::Timers::new(hz);
+                    timers.refresh();
+                    sampler.wall = Some(timers);
+                }
+                Ok(sampler)
+            }
             Err(reason) => {
                 sampler.halted = true;
                 Err(reason)
             }
+        }
+    }
+
+    /// Wall-clock mode: arms a timer for every thread that started since the
+    /// last call and deletes those of threads that ended. Other modes: nothing.
+    pub(crate) fn refresh_threads(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(timers) = self.wall.as_mut()
+            && !self.halted
+        {
+            timers.refresh();
         }
     }
 
@@ -116,6 +149,10 @@ impl Sampler {
             return;
         }
         self.halted = true;
+        #[cfg(target_os = "linux")]
+        if let Some(mut timers) = self.wall.take() {
+            timers.delete_all();
+        }
         disarm_timer();
         // The handler stays installed (see "Stop protocol" in the module
         // documentation): a tick already on its way finds `ENABLED` false.
@@ -163,7 +200,17 @@ impl Drop for Sampler {
     }
 }
 
-fn arm(hz: u32) -> Result<(), Disabled> {
+/// What the sampling timer counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clock {
+    /// Process CPU time (`ITIMER_PROF`): where the CPU goes. The default.
+    Cpu,
+    /// Wall time, per thread (Linux): where each thread spends its time,
+    /// running or waiting. Profiles are of kind `wall`.
+    Wall,
+}
+
+fn arm(hz: u32, clock: Clock) -> Result<(), Disabled> {
     let Some(previous) = disposition() else {
         return Err(Disabled::Unsupported);
     };
@@ -214,6 +261,10 @@ fn arm(hz: u32) -> Result<(), Disabled> {
         return Err(Disabled::SignalInUse);
     }
 
+    if clock == Clock::Wall {
+        // The per-thread timers are created by the caller.
+        return Ok(());
+    }
     let micros = (1_000_000 / hz.max(1)).max(1);
     let tick = libc::timeval {
         tv_sec: 0,
@@ -293,6 +344,15 @@ fn page_size() -> usize {
         .unwrap_or(4096)
 }
 
+/// The calling thread's `pthread_self()` as a number; never 0 for a live
+/// thread. Async-signal-safe in practice on both targets: it reads the
+/// thread-pointer register.
+pub(crate) fn thread_key() -> usize {
+    // SAFETY: `pthread_self` has no preconditions.
+    let me = unsafe { libc::pthread_self() };
+    me as usize
+}
+
 /// CPU time this process has used so far, all threads, in nanoseconds.
 pub(crate) fn process_cpu_nanos() -> Option<u64> {
     let mut now = libc::timespec {
@@ -324,6 +384,158 @@ pub(crate) fn loader_symbol(address: usize) -> Option<String> {
     let name = unsafe { std::ffi::CStr::from_ptr(info.dli_sname) };
     let name = name.to_string_lossy();
     (!name.is_empty()).then(|| name.into_owned())
+}
+
+/// Wall-clock timers, one per thread of the process (Linux).
+#[cfg(target_os = "linux")]
+mod wall {
+    use std::collections::HashMap;
+    use std::ffi::c_int;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    /// Threads timed at once; beyond this, new threads are not sampled.
+    const MAX_THREADS: usize = 512;
+
+    /// The probe's own threads, which are never sampled.
+    static OWN: [AtomicI32; 4] = [const { AtomicI32::new(0) }; 4];
+
+    /// Marks the calling thread as the probe's own.
+    pub(crate) fn exclude_current_thread() {
+        let tid = current_tid();
+        for slot in &OWN {
+            if slot
+                .compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn forget_current_thread() {
+        let tid = current_tid();
+        for slot in &OWN {
+            slot.compare_exchange(tid, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .ok();
+        }
+    }
+
+    fn current_tid() -> i32 {
+        // SAFETY: `gettid` has no arguments and no preconditions.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        i32::try_from(tid).unwrap_or(0)
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct Timers {
+        interval: libc::timespec,
+        timers: HashMap<i32, libc::timer_t>,
+    }
+
+    // SAFETY: a `timer_t` is an opaque kernel timer id; nothing in it is tied
+    // to the thread that created it.
+    unsafe impl Send for Timers {}
+
+    impl Timers {
+        pub(crate) fn new(hz: u32) -> Self {
+            // Supported Linux targets are 64-bit: `c_long` holds any `u32`.
+            let nanos: libc::c_long = 1_000_000_000 / libc::c_long::from(hz.max(1));
+            Self {
+                interval: libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: nanos,
+                },
+                timers: HashMap::new(),
+            }
+        }
+
+        pub(crate) fn refresh(&mut self) {
+            let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
+                return;
+            };
+            let own: Vec<i32> = OWN.iter().map(|t| t.load(Ordering::Relaxed)).collect();
+            let mut alive: Vec<i32> = entries
+                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+                .filter(|tid| !own.contains(tid))
+                .collect();
+            alive.sort_unstable();
+            self.timers.retain(|tid, timer| {
+                let keep = alive.binary_search(tid).is_ok();
+                if !keep {
+                    delete(*timer);
+                }
+                keep
+            });
+            for tid in alive {
+                if self.timers.len() >= MAX_THREADS {
+                    break;
+                }
+                if !self.timers.contains_key(&tid)
+                    && let Some(timer) = self.create(tid)
+                {
+                    self.timers.insert(tid, timer);
+                }
+            }
+        }
+
+        fn create(&self, tid: i32) -> Option<libc::timer_t> {
+            // SAFETY: an all-zero `sigevent` is a valid value of this plain C struct.
+            let mut event: libc::sigevent = unsafe { std::mem::zeroed() };
+            event.sigev_notify = libc::SIGEV_THREAD_ID;
+            event.sigev_signo = libc::SIGPROF;
+            event.sigev_notify_thread_id = tid;
+            let mut timer: libc::timer_t = std::ptr::null_mut();
+            // SAFETY: `event` and `timer` are live and writable; the kernel
+            // checks that `tid` is a thread of this process.
+            let created = unsafe {
+                libc::timer_create(libc::CLOCK_MONOTONIC, &raw mut event, &raw mut timer)
+            };
+            if created != 0 {
+                return None;
+            }
+            let spec = libc::itimerspec {
+                it_interval: self.interval,
+                it_value: self.interval,
+            };
+            // SAFETY: `timer` was just created; `spec` is a live `itimerspec`.
+            let armed: c_int =
+                unsafe { libc::timer_settime(timer, 0, &raw const spec, std::ptr::null_mut()) };
+            if armed != 0 {
+                delete(timer);
+                return None;
+            }
+            Some(timer)
+        }
+
+        pub(crate) fn delete_all(&mut self) {
+            for (_, timer) in self.timers.drain() {
+                delete(timer);
+            }
+        }
+    }
+
+    impl Drop for Timers {
+        fn drop(&mut self) {
+            self.delete_all();
+        }
+    }
+
+    fn delete(timer: libc::timer_t) {
+        // SAFETY: `timer` came from `timer_create` and is deleted once.
+        let _: c_int = unsafe { libc::timer_delete(timer) };
+    }
+}
+
+/// Marks the calling thread as one of the probe's own, which wall-clock
+/// sampling leaves out, until [`forget_own_thread`].
+pub(crate) fn exclude_own_thread() {
+    #[cfg(target_os = "linux")]
+    wall::exclude_current_thread();
+}
+
+pub(crate) fn forget_own_thread() {
+    #[cfg(target_os = "linux")]
+    wall::forget_current_thread();
 }
 
 struct Registers {
@@ -378,8 +590,7 @@ fn record(context: *mut c_void) {
     if depth >= MAX_DEPTH {
         DEPTH_CAPPED.fetch_add(1, Ordering::Relaxed);
     }
-    // No span id yet: a later version reads it from a thread-local atomic here.
-    slot.publish(depth, 0);
+    slot.publish(depth, crate::labels::current_in_handler());
     TAKEN.fetch_add(1, Ordering::Relaxed);
 }
 

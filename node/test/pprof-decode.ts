@@ -27,6 +27,9 @@ export interface DecodedProfile {
   readonly durationNanos: bigint;
   readonly locationCount: number;
   readonly functionCount: number;
+  readonly mappings: ReadonlyArray<{ readonly filename: string; readonly buildId: string }>;
+  /** The mapping filename of each sample's leaf location, '' when it has none. */
+  readonly leafMappings: readonly string[];
 }
 
 class Reader {
@@ -141,6 +144,18 @@ export function decodeProfile(bytes: Uint8Array): DecodedProfile {
     }),
   );
 
+  const mappingRows = new Map(
+    submessages(root, 3).map((raw) => [
+      scalar(raw, 1),
+      { filename: string(scalar(raw, 5)), buildId: string(scalar(raw, 7)) },
+    ]),
+  );
+  const locationMapping = new Map(submessages(root, 4).map((raw) => [scalar(raw, 1), scalar(raw, 2)]));
+  const leafMappings = submessages(root, 2).map((raw) => {
+    const leaf = (raw.repeated.get(1) ?? []).flatMap(numbers)[0];
+    const mapping = leaf === undefined ? undefined : mappingRows.get(locationMapping.get(leaf) ?? 0);
+    return mapping?.filename ?? '';
+  });
   const samples = submessages(root, 2).map((raw): DecodedSample => {
     const frames = (raw.repeated.get(1) ?? []).flatMap(numbers).flatMap((id) => {
       const location = locations.get(id);
@@ -163,6 +178,8 @@ export function decodeProfile(bytes: Uint8Array): DecodedProfile {
     durationNanos: root.scalars.get(10) ?? 0n,
     locationCount: locations.size,
     functionCount: functions.size,
+    mappings: [...mappingRows.values()],
+    leafMappings,
   };
 }
 

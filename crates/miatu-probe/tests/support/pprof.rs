@@ -23,6 +23,9 @@ pub struct Profile {
 pub struct Sample {
     pub location_ids: Vec<u64>,
     pub values: Vec<i64>,
+    /// String labels, (key, value).
+    pub labels: Vec<(String, String)>,
+    raw_labels: Vec<(u64, u64)>,
 }
 
 #[derive(Debug, Default)]
@@ -31,6 +34,7 @@ pub struct Mapping {
     pub memory_start: u64,
     pub memory_limit: u64,
     pub filename: String,
+    pub build_id: String,
 }
 
 #[derive(Debug, Default)]
@@ -174,19 +178,21 @@ pub fn decode(data: &[u8]) -> Profile {
                         2 => sample
                             .values
                             .extend(packed(&value).iter().map(|v| *v as i64)),
+                        3 => sample.raw_labels.push(pair(bytes(&value))),
                         _ => {}
                     }
                 }
                 profile.samples.push(sample);
             }
             3 => {
-                let mut mapping = (Mapping::default(), 0u64);
+                let mut mapping = (Mapping::default(), 0u64, 0u64);
                 for (number, value) in fields(bytes(&value)) {
                     match number {
                         1 => mapping.0.id = scalar(&value),
                         2 => mapping.0.memory_start = scalar(&value),
                         3 => mapping.0.memory_limit = scalar(&value),
                         5 => mapping.1 = scalar(&value),
+                        7 => mapping.2 = scalar(&value),
                         _ => {}
                     }
                 }
@@ -252,9 +258,23 @@ pub fn decode(data: &[u8]) -> Profile {
             "duplicate function {id}"
         );
     }
-    for (mut mapping, filename) in mappings {
+    for (mut mapping, filename, build_id) in mappings {
         mapping.filename = text(filename);
+        mapping.build_id = text(build_id);
         profile.mappings.push(mapping);
+    }
+    let labels: Vec<Vec<(String, String)>> = profile
+        .samples
+        .iter()
+        .map(|s| {
+            s.raw_labels
+                .iter()
+                .map(|(k, v)| (text(*k), text(*v)))
+                .collect()
+        })
+        .collect();
+    for (sample, labels) in profile.samples.iter_mut().zip(labels) {
+        sample.labels = labels;
     }
     profile
 }
@@ -284,6 +304,18 @@ impl Profile {
     }
 
     /// Sum of the stored value (the last one) over all samples.
+    /// The value of every sample labelled `operation=name` (`""`: unlabelled).
+    pub fn total_for_operation(&self, name: &str) -> i64 {
+        self.samples
+            .iter()
+            .filter(|s| {
+                let operation = s.labels.iter().find(|(k, _)| k == "operation");
+                operation.map_or("", |(_, v)| v.as_str()) == name
+            })
+            .map(|s| s.values.last().copied().unwrap_or(0))
+            .sum()
+    }
+
     pub fn total(&self) -> i64 {
         self.samples.iter().filter_map(|s| s.values.last()).sum()
     }

@@ -43,6 +43,8 @@ pub(crate) struct Image {
     pub(crate) end: usize,
     pub(crate) offset: u64,
     pub(crate) path: String,
+    /// GNU build id or Mach-O UUID, lowercase hex; empty when unknown.
+    pub(crate) build_id: String,
 }
 
 /// The range that contains `address`, if the last published snapshot has one.
@@ -131,6 +133,7 @@ pub(crate) fn parse(maps: &str) -> (Vec<(usize, usize)>, Vec<Image>) {
                 end,
                 offset: u64::from_str_radix(offset, 16).unwrap_or(0),
                 path: path.to_owned(),
+                build_id: String::new(),
             });
         }
     }
@@ -159,7 +162,8 @@ pub(crate) fn refresh() -> Option<usize> {
     Some(0)
 }
 
-/// Executable images of this process, sorted by start address.
+/// Executable images of this process, sorted by start address, without
+/// build ids.
 #[cfg(target_os = "linux")]
 pub(crate) fn images() -> Vec<Image> {
     let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
@@ -173,6 +177,38 @@ pub(crate) fn images() -> Vec<Image> {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn images() -> Vec<Image> {
     Vec::new()
+}
+
+/// Executable images with their build ids, for the pprof mapping table.
+#[cfg(target_os = "linux")]
+pub(crate) fn images_with_build_ids() -> Vec<Image> {
+    let modules = crate::buildid::modules();
+    let mut images = images();
+    for image in &mut images {
+        if let Some(module) = modules.iter().find(|m| m.path == image.path) {
+            image.build_id.clone_from(&module.build_id);
+        }
+    }
+    images
+}
+
+/// macOS has no `/proc/self/maps`: dyld's image list gives each image's
+/// text range and UUID.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn images_with_build_ids() -> Vec<Image> {
+    let mut images: Vec<Image> = crate::buildid::modules()
+        .into_iter()
+        .filter(|module| module.start < module.end)
+        .map(|module| Image {
+            start: module.start,
+            end: module.end,
+            offset: 0,
+            path: module.path,
+            build_id: module.build_id,
+        })
+        .collect();
+    images.sort_by_key(|image| image.start);
+    images
 }
 
 #[cfg(test)]

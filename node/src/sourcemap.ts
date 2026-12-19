@@ -32,6 +32,8 @@ export class SourceMapError extends Error {
 export class SourceMap {
   private constructor(
     readonly sourceRoot: string,
+    /** The map's `debugId` (ECMA-426 proposal), when the bundler wrote one. */
+    readonly debugId: string | undefined,
     private readonly sources: ReadonlyArray<string | null>,
     /** `[generatedLine, generatedColumn, sourceIndex, originalLine]` per segment, all 0-based, in generated order. */
     private readonly segments: Int32Array,
@@ -53,8 +55,10 @@ export class SourceMap {
       throw new SourceMapError('source map lacks sources or mappings');
     }
     const cleanSources = sources.map((source: unknown) => (typeof source === 'string' ? source : null));
+    const debugId = map['debugId'] ?? map['debug_id'];
     return new SourceMap(
       typeof sourceRoot === 'string' ? sourceRoot : '',
+      typeof debugId === 'string' && debugId.length <= 64 ? debugId.toLowerCase() : undefined,
       cleanSources,
       decodeMappings(mappings, cleanSources.length),
     );
