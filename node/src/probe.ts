@@ -133,10 +133,19 @@ async function buildProfile(
   return pack(converted.pprof, converted.samples);
 }
 
+/**
+ * `bytes` in an ArrayBuffer of its own size. zlib hands back views into its
+ * 64 KiB output chunk: a 300-byte GC profile queued while the server is down
+ * would hold all 64 KiB, uncounted by the queue's byte limit.
+ */
+export function exact(bytes: Uint8Array): Uint8Array {
+  return bytes.byteLength === bytes.buffer.byteLength ? bytes : new Uint8Array(bytes);
+}
+
 async function pack(pprof: PprofProfile, samples: number): Promise<BuiltProfile | undefined> {
   const encoded = encodeProfile(pprof);
   if (encoded.byteLength > MAX_PROFILE_BYTES) return undefined;
-  return { body: await gzipAsync(encoded), samples };
+  return { body: exact(await gzipAsync(encoded)), samples };
 }
 
 class RunningProbe implements ProbeHandle {

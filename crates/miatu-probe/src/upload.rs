@@ -293,7 +293,10 @@ fn encode(window: &Window, symbolizer: &mut Symbolizer, executable: &str) -> Opt
         Compression::default(),
     );
     gzip.write_all(&raw).ok()?;
-    gzip.finish().ok()
+    let mut body = gzip.finish().ok()?;
+    // The queue limits `len`; spare capacity would be held uncounted.
+    body.shrink_to_fit();
+    Some(body)
 }
 
 /// `now + wait`, or a day from now when that does not fit an `Instant`.

@@ -146,6 +146,9 @@ export class HttpSink implements ProfileSink {
       this.dropped++;
       return;
     }
+    // A view into a larger buffer would keep all of it alive while queued.
+    const body = batch.body;
+    if (body.byteLength !== body.buffer.byteLength) batch = { ...batch, body: new Uint8Array(body) };
     this.queue.push({ batch, attempts: 0 });
     this.queuedBytes += batch.body.byteLength;
     while (this.queuedBytes > this.maxQueueBytes) this.dropOldest();

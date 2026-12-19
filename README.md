@@ -123,6 +123,11 @@ dependencies. Source maps are applied in the process.
 `MIATU_URL` and `MIATU_KEY` turn a probe on; everything else is in
 [docs/wire.md](docs/wire.md).
 
+## Budgets
+
+CI fails a change that makes a probe cost more CPU, or hold more memory while
+the server is unreachable, than [docs/budgets.md](docs/budgets.md) allows.
+
 ## State
 
 Neither package is published: the crate and npm names wait on the owner.
