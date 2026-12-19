@@ -35,6 +35,21 @@ The pprof message:
   never multiplies by `period` or by a rate. A probe whose timer delivers
   fewer ticks than asked (`ITIMER_PROF` on macOS) measures the period of each
   window (CPU time used divided by ticks) instead of assuming `1/hz`.
+- Kinds beyond CPU (Node), one profile per kind per window, each with
+  `[("samples","count"), (kind, unit)]`:
+  - `loop_delay_time` (`nanoseconds`): how late the event loop ran a 10 ms
+    timer (`monitorEventLoopDelay`), the resolution itself left out, spread
+    over the stacks of the window's busy stretches of 20 ms or more in
+    proportion to their CPU time. Delay with no such stretch is one
+    `(event loop delay)` frame.
+  - `gc_time` (`nanoseconds`): time in garbage collection
+    (`PerformanceObserver('gc')`), stacks `(garbage collector)` >
+    `(minor)` / `(major)` / `(incremental)` / `(weak callbacks)`.
+  - `inuse_space` (`bytes`): live memory from V8's sampling heap profiler
+    (512 KiB interval), by allocating stack, as of the end of the window. A
+    level, not a flow: the server adds windows, so read shares, not totals.
+
+  `MIATU_PROFILE_SIGNALS` (`loop,gc,heap`, default all; `none`) chooses them.
 - What `cpu` means per runtime: `rust` is CPU time of all threads; `node` is
   the time the main thread was not idle, which includes time blocked in a
   synchronous call.
@@ -112,6 +127,7 @@ Environment first, code overrides it.
 | `MIATU_VERSION`, `MIATU_ENV`, `MIATU_REVISION`, `MIATU_REPOSITORY` | unset | identity, as above |
 | `MIATU_PROFILE_HZ` | `99` | CPU sampling rate, 1 to 1000 |
 | `MIATU_PROFILE_PERIOD` | `60` | seconds per uploaded window, fractions allowed |
+| `MIATU_PROFILE_SIGNALS` | `loop,gc,heap` | Node: profiles sent beside CPU; `none` for CPU only |
 | `MIATU_PROBE` | `on` | `off` disables everything |
 
 ## What a probe must never do

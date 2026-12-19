@@ -4,6 +4,7 @@
  */
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { ALL_SIGNALS, type SignalKind } from './signals.js';
 import type { ProfileSink } from './sink.js';
 
 export const DEFAULT_PROJECT = 'default';
@@ -29,6 +30,11 @@ export interface ProbeOptions {
   readonly repository?: string;
   readonly profileHz?: number;
   readonly profilePeriodSeconds?: number;
+  /**
+   * Profiles sent beside CPU: `loop` (event-loop delay), `gc`, `heap`. All by
+   * default; `MIATU_PROFILE_SIGNALS=loop,gc` or `none` to choose.
+   */
+  readonly signals?: readonly SignalKind[];
   /** `false` is `MIATU_PROBE=off`. */
   readonly enabled?: boolean;
   /** Receives every profile instead of the HTTP uploader; no URL or key needed. */
@@ -53,6 +59,7 @@ export interface Upstream {
 
 export interface ProbeConfig {
   readonly identity: Identity;
+  readonly signals: ReadonlySet<SignalKind>;
   readonly intervalMicros: number;
   readonly periodMs: number;
   readonly upstream?: Upstream;
@@ -71,6 +78,15 @@ function text(value: string | undefined): string | undefined {
 function numberIn(value: number | undefined, fallback: number, min: number, max: number): number {
   if (value === undefined || !Number.isFinite(value) || value <= 0) return fallback;
   return Math.min(Math.max(value, min), max);
+}
+
+/** `MIATU_PROFILE_SIGNALS`: a comma list of signal kinds, `none`, or unset for all. */
+export function parseSignals(value: string | undefined): readonly SignalKind[] {
+  const raw = text(value)?.toLowerCase();
+  if (raw === undefined || raw === 'all') return ALL_SIGNALS;
+  if (raw === 'none') return [];
+  const wanted = new Set(raw.split(',').map((part) => part.trim()));
+  return ALL_SIGNALS.filter((kind) => wanted.has(kind));
 }
 
 function parseNumber(value: string | undefined): number | undefined {
@@ -152,6 +168,7 @@ export function resolveConfig(
   return {
     kind: 'on',
     config: {
+      signals: new Set(options.signals ?? parseSignals(env['MIATU_PROFILE_SIGNALS'])),
       identity: {
         project: text(options.project) ?? text(env['MIATU_PROJECT']) ?? DEFAULT_PROJECT,
         service,

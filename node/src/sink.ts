@@ -6,6 +6,8 @@
 export interface ProfileBatch {
   /** Gzip-compressed pprof. */
   readonly body: Uint8Array;
+  /** The profile's kind: `cpu`, `loop_delay_time`, `gc_time`, `inuse_space`. */
+  readonly kind?: string;
   readonly startEpochMs: number;
   readonly durationMs: number;
   readonly samples: number;

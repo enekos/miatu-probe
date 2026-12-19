@@ -54,6 +54,12 @@ export interface ConvertOptions {
   readonly ownUrlPrefix?: string;
   /** Operation labels over the window ([`withOperation`]). */
   readonly timeline?: Timeline;
+  /**
+   * Instead of CPU time, a `loop_delay_time` profile: the event-loop delay
+   * measured over the window (`lagMicros`), spread over the stacks of the
+   * synchronous stretches of at least `blockingMicros` that caused it.
+   */
+  readonly loopDelay?: { readonly lagMicros: number; readonly blockingMicros: number };
 }
 
 export interface ConvertedProfile {
@@ -65,6 +71,8 @@ export interface ConvertedProfile {
 export const MAX_STACK_FRAMES = 512;
 export const PROBE_FRAME_NAME = '(miatu probe)';
 const IDLE_FRAME_NAME = '(idle)';
+/** The frame of event-loop delay that no blocking stretch of the CPU profile explains. */
+export const LOOP_DELAY_FRAME_NAME = '(event loop delay)';
 const ROOT_FRAME_NAME = '(root)';
 const ANONYMOUS_FRAME_NAME = '(anonymous)';
 const MAX_DELTA_INTERVALS = 10;
@@ -94,7 +102,7 @@ export function apportion(total: number, weights: readonly number[]): number[] {
   return shares;
 }
 
-class Tables {
+export class Tables {
   readonly functions: PprofFunction[] = [];
   readonly locations: PprofLocation[] = [];
   private readonly functionIds = new Map<string, number>();
@@ -129,21 +137,15 @@ function weighSamples(
   profile: CpuProfile,
   intervalMicros: number,
   timeline: Timeline,
+  isIdle: (nodeId: number) => boolean,
+  blockingMicros?: number,
 ): Map<number, Map<number, Weight>> {
   const samples = profile.samples ?? [];
   const deltas = profile.timeDeltas ?? [];
   const maxDelta = intervalMicros * MAX_DELTA_INTERVALS;
   const weights = new Map<number, Map<number, Weight>>();
   const labelled = timeline !== EMPTY_TIMELINE;
-  let elapsed = 0;
-  for (let index = 0; index < samples.length; index++) {
-    elapsed += deltas[index] ?? 0;
-    const nodeId = samples[index];
-    if (nodeId === undefined) continue;
-    // A sample stands for the time until the next one; the last, until the profile ends.
-    const until = index + 1 < samples.length ? deltas[index + 1] : profile.endTime - profile.startTime - elapsed;
-    const micros = until === undefined || until <= 0 ? intervalMicros : Math.min(until, maxDelta);
-    const operation = labelled ? operationAt(timeline, profile.startTime + elapsed) : 0;
+  const add = (nodeId: number, operation: number, micros: number): void => {
     let byOperation = weights.get(nodeId);
     if (byOperation === undefined) {
       byOperation = new Map();
@@ -155,7 +157,34 @@ function weighSamples(
       weight.count++;
       weight.micros += micros;
     }
+  };
+  // With `blockingMicros`, only runs of busy samples that long are kept.
+  let run: Array<[number, number, number]> = [];
+  let runMicros = 0;
+  const endRun = (): void => {
+    if (blockingMicros !== undefined && runMicros >= blockingMicros) {
+      for (const [nodeId, operation, micros] of run) add(nodeId, operation, micros);
+    }
+    run = [];
+    runMicros = 0;
+  };
+  let elapsed = 0;
+  for (let index = 0; index < samples.length; index++) {
+    elapsed += deltas[index] ?? 0;
+    const nodeId = samples[index];
+    if (nodeId === undefined) continue;
+    // A sample stands for the time until the next one; the last, until the profile ends.
+    const until = index + 1 < samples.length ? deltas[index + 1] : profile.endTime - profile.startTime - elapsed;
+    const micros = until === undefined || until <= 0 ? intervalMicros : Math.min(until, maxDelta);
+    const operation = labelled ? operationAt(timeline, profile.startTime + elapsed) : 0;
+    if (blockingMicros === undefined) add(nodeId, operation, micros);
+    else if (isIdle(nodeId)) endRun();
+    else {
+      run.push([nodeId, operation, micros]);
+      runMicros += micros;
+    }
   }
+  endRun();
   return weights;
 }
 
@@ -225,9 +254,28 @@ export function convertProfile(options: ConvertOptions): ConvertedProfile {
 
   const own: Weight = { count: 0, micros: 0 };
 
+  const isIdleNode = (nodeId: number): boolean => {
+    const node = nodes.get(nodeId);
+    return node === undefined || (node.callFrame.functionName === IDLE_FRAME_NAME && node.callFrame.url === '');
+  };
+  const loopDelay = options.loopDelay;
   const weighed: Array<[number, number, Weight]> = [];
-  for (const [nodeId, byOperation] of weighSamples(profile, intervalMicros, options.timeline ?? EMPTY_TIMELINE)) {
+  for (const [nodeId, byOperation] of weighSamples(
+    profile,
+    intervalMicros,
+    options.timeline ?? EMPTY_TIMELINE,
+    isIdleNode,
+    loopDelay?.blockingMicros,
+  )) {
     for (const [operation, weight] of byOperation) weighed.push([nodeId, operation, weight]);
+  }
+  if (loopDelay !== undefined) {
+    // The blocking stretches carry the delay the loop measured, in proportion.
+    const blocked = weighed.reduce((total, [, , weight]) => total + weight.micros, 0);
+    if (blocked > 0) {
+      const scale = loopDelay.lagMicros / blocked;
+      for (const [, , weight] of weighed) weight.micros = Math.round(weight.micros * scale);
+    }
   }
 
   for (const [nodeId, operation, weight] of weighed) {
@@ -290,20 +338,25 @@ export function convertProfile(options: ConvertOptions): ConvertedProfile {
   if (own.count > 0) {
     emit([tables.location(PROBE_FRAME_NAME, '', 0, 0)], own.count, own.micros);
   }
+  if (loopDelay !== undefined && weighed.length === 0 && loopDelay.lagMicros > 0) {
+    emit([tables.location(LOOP_DELAY_FRAME_NAME, '', 0, 0)], 1, Math.round(loopDelay.lagMicros));
+    kept++;
+  }
 
+  const kind = loopDelay === undefined ? 'cpu' : 'loop_delay_time';
   return {
     samples: kept,
     pprof: {
       sampleTypes: [
         { type: 'samples', unit: 'count' },
-        { type: 'cpu', unit: 'nanoseconds' },
+        { type: kind, unit: 'nanoseconds' },
       ],
       samples,
       locations: tables.locations,
       functions: tables.functions,
       timeNanos: BigInt(Math.round(options.startEpochMs)) * 1_000_000n,
       durationNanos: BigInt(Math.max(Math.round(profile.endTime - profile.startTime), 0)) * 1000n,
-      periodType: { type: 'cpu', unit: 'nanoseconds' },
+      periodType: { type: kind, unit: 'nanoseconds' },
       period: intervalMicros * NANOS_PER_MICRO,
     },
   };

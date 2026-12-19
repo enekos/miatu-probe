@@ -13,8 +13,9 @@ import {
 } from './config.js';
 import { convertProfile, scriptUrls, type CpuProfile } from './convert.js';
 import { startRecording, stopRecording, takeTimeline, type Timeline } from './operations.js';
-import { encodeProfile } from './pprof.js';
+import { encodeProfile, type PprofProfile } from './pprof.js';
 import { startInspectorProfiler, type CpuProfiler, type RotationMode } from './profiler.js';
+import { heapProfile, heapUrls, Signals, BLOCKING_MICROS } from './signals.js';
 import { HttpSink, type ProfileSink } from './sink.js';
 import { findRepositoryRoot, SourceResolver } from './sources.js';
 import { PROBE_NAME, PROBE_VERSION } from './version.js';
@@ -114,6 +115,7 @@ async function buildProfile(
   intervalMicros: number,
   sources: SourceResolver,
   timeline: Timeline,
+  loopDelay?: { lagMicros: number; blockingMicros: number },
 ): Promise<BuiltProfile | undefined> {
   await sources.prepare(scriptUrls(profile));
   const converted = convertProfile({
@@ -123,17 +125,23 @@ async function buildProfile(
     frames: sources,
     ownUrlPrefix: OWN_URL_PREFIX,
     timeline,
+    ...(loopDelay === undefined ? {} : { loopDelay }),
   });
   if (converted.samples === 0) return { body: new Uint8Array(0), samples: 0 };
-  const encoded = encodeProfile(converted.pprof);
+  return pack(converted.pprof, converted.samples);
+}
+
+async function pack(pprof: PprofProfile, samples: number): Promise<BuiltProfile | undefined> {
+  const encoded = encodeProfile(pprof);
   if (encoded.byteLength > MAX_PROFILE_BYTES) return undefined;
-  return { body: await gzipAsync(encoded), samples: converted.samples };
+  return { body: await gzipAsync(encoded), samples };
 }
 
 class RunningProbe implements ProbeHandle {
   private readonly sink: ProfileSink;
   private readonly sources = new SourceResolver({ root: findRepositoryRoot(process.cwd()) });
   private profiler: CpuProfiler | undefined;
+  private signals: Signals | undefined;
   private timer: NodeJS.Timeout | undefined;
   private work: Promise<void> = Promise.resolve();
   private pendingRotations = 0;
@@ -220,6 +228,8 @@ class RunningProbe implements ProbeHandle {
         await this.sink.flush(FLUSH_TIMEOUT_MS);
       } finally {
         stopRecording();
+        this.signals?.close();
+        this.signals = undefined;
         this.profiler?.close();
         this.profiler = undefined;
         this.onStopped();
@@ -242,6 +252,14 @@ class RunningProbe implements ProbeHandle {
       this.profiler = startInspectorProfiler(this.config.intervalMicros);
       startRecording();
       this.rotation = this.profiler.mode;
+      if (this.config.signals.size > 0) {
+        try {
+          this.signals = new Signals(this.config.signals);
+        } catch (error) {
+          this.errors++;
+          this.log('signals', `loop, GC and heap profiles are off: ${String(error)}`);
+        }
+      }
       this.windowStartMs = Date.now();
     } catch (error) {
       this.errors++;
@@ -277,8 +295,32 @@ class RunningProbe implements ProbeHandle {
     const profile = final ? profiler.stop() : profiler.rotate();
     const timeline = takeTimeline();
     this.windowStartMs = Date.now();
+    const durationMs = (profile.endTime - profile.startTime) / 1000;
+    const signals = this.signals?.take(startEpochMs, durationMs);
 
     const built = await buildProfile(profile, startEpochMs, this.config.intervalMicros, this.sources, timeline);
+    this.send('cpu', built, startEpochMs, durationMs);
+    if (signals === undefined) return;
+    if (signals.lagMicros !== undefined) {
+      const loop = await buildProfile(profile, startEpochMs, this.config.intervalMicros, this.sources, timeline, {
+        lagMicros: signals.lagMicros,
+        blockingMicros: BLOCKING_MICROS,
+      });
+      this.send('loop_delay_time', loop, startEpochMs, durationMs);
+    }
+    if (signals.gc !== undefined) {
+      this.send('gc_time', await pack(signals.gc, signals.gc.samples.length), startEpochMs, durationMs);
+    }
+    if (signals.heap !== undefined) {
+      await this.sources.prepare(heapUrls(signals.heap));
+      const heap = heapProfile(signals.heap, startEpochMs, durationMs, this.sources);
+      if (heap.samples.length > 0) {
+        this.send('inuse_space', await pack(heap, heap.samples.length), startEpochMs, durationMs);
+      }
+    }
+  }
+
+  private send(kind: string, built: BuiltProfile | undefined, startEpochMs: number, durationMs: number): void {
     if (built === undefined) {
       this.droppedHere++;
       this.log('too-large', 'a profile over 16 MiB was dropped');
@@ -286,13 +328,8 @@ class RunningProbe implements ProbeHandle {
     }
     if (built.samples === 0) return;
     this.profiles++;
-    this.samples += built.samples;
-    this.sink.push({
-      body: built.body,
-      startEpochMs,
-      durationMs: (profile.endTime - profile.startTime) / 1000,
-      samples: built.samples,
-    });
+    if (kind === 'cpu') this.samples += built.samples;
+    this.sink.push({ body: built.body, kind, startEpochMs, durationMs, samples: built.samples });
   }
 }
 

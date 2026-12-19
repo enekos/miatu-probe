@@ -73,7 +73,7 @@ test('withOperation notes its transitions and nesting keeps the outer name', asy
 
 test('samples taken inside an operation carry its label, through awaits', async () => {
   const sink = memorySink();
-  const handle = probe.start({ sink, profilePeriodSeconds: 3600, service: 'ops-test' });
+  const handle = probe.start({ sink, profilePeriodSeconds: 3600, service: 'ops-test', signals: [] });
   assert.equal(handle.active, true);
   await withOperation('GET /labelled', () => spinFor(600));
   await spinFor(400);
