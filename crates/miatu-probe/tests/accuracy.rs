@@ -191,6 +191,65 @@ fn a_labelled_thread_is_reported_under_its_operation() {
     assert_eq!(profile.total_for_operation("GET /hot"), 0);
 }
 
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn sleep_in_wall_test(duration: Duration) {
+    std::thread::sleep(duration);
+    std::hint::black_box(());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wall_clock_sees_a_sleeping_thread_as_much_as_a_busy_one() {
+    let _guard = ONE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    let sink = MemorySink::new();
+    let config = Config::new()
+        .hz(HZ)
+        .clock(miatu_probe::Clock::Wall)
+        .period(Duration::from_secs(3600))
+        .quiet(true);
+    let probe = miatu_probe::start_with_sink(config, sink.clone()).unwrap();
+    if support::skipped_under_emulation(&probe) {
+        return;
+    }
+    assert_eq!(probe.disabled_reason(), None);
+    // The collector arms a timer for a new thread within a tick (100 ms).
+    let sleeper = std::thread::spawn(|| sleep_in_wall_test(Duration::from_secs(3)));
+    let burner = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(1));
+        workload::burn_for(1, Duration::from_secs(3))
+    });
+    sleeper.join().unwrap();
+    burner.join().unwrap();
+    probe.stop();
+
+    let profile = pprof::decode_gzipped(&sink.take().pop().unwrap());
+    assert_eq!(
+        profile.sample_types[1],
+        ("wall".to_owned(), "nanoseconds".to_owned())
+    );
+    let slept = profile.total_through("sleep_in_wall_test") as f64 / 1e9;
+    let burned = profile.total_through("workload::round") as f64 / 1e9;
+    println!("wall: slept={slept:.2}s burned={burned:.2}s");
+    assert!((2.4..=3.3).contains(&slept), "sleeping thread: {slept:.2}s");
+    assert!(
+        (2.4..=3.3).contains(&burned),
+        "burning thread: {burned:.2}s"
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn wall_clock_is_refused_off_linux() {
+    let _guard = ONE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    let config = Config::new().clock(miatu_probe::Clock::Wall).quiet(true);
+    let probe = miatu_probe::start_with_sink(config, MemorySink::new()).unwrap();
+    assert_eq!(
+        probe.disabled_reason(),
+        Some(miatu_probe::Disabled::WallClockUnsupported)
+    );
+}
+
 #[test]
 fn profile_for_returns_one_profile_without_a_network() {
     let _guard = ONE_PROBE.lock().unwrap_or_else(|e| e.into_inner());

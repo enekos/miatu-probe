@@ -85,6 +85,7 @@ pub use config::Config;
 pub use labels::{OperationGuard, operation};
 #[cfg(feature = "tracing")]
 pub use layer::OperationLayer;
+pub use sampler::Clock;
 pub use stats::Stats;
 pub use upload::{Delivery, MemorySink, Sink};
 
@@ -121,6 +122,8 @@ pub enum Disabled {
     Emulated,
     /// No sampler for this target, or the system refused the handler or timer.
     Unsupported,
+    /// [`Clock::Wall`] was asked for on a system other than Linux.
+    WallClockUnsupported,
 }
 
 impl fmt::Display for Disabled {
@@ -136,6 +139,7 @@ impl fmt::Display for Disabled {
             Self::TimerInUse => "the profiling timer is already armed",
             Self::Emulated => "running under Rosetta translation, where signal sampling is unsafe",
             Self::Unsupported => "CPU sampling is not available on this system",
+            Self::WallClockUnsupported => "wall-clock sampling needs Linux",
         })
     }
 }
@@ -331,7 +335,7 @@ fn launch(config: &Config, sink: Box<dyn Sink>) -> Result<Probe, Error> {
     } else {
         // Linux: the handler needs the stack ranges before the first tick.
         let _: Option<usize> = stackmap::refresh();
-        Sampler::start(config.hz)
+        Sampler::start(config.hz, config.clock)
     };
     let sampler = match started {
         Ok(sampler) => sampler,
@@ -365,7 +369,11 @@ fn launch(config: &Config, sink: Box<dyn Sink>) -> Result<Probe, Error> {
     };
     let uploader = std::thread::Builder::new()
         .name("miatu-probe-up".to_owned())
-        .spawn(move || uploader.run())
+        .spawn(move || {
+            sampler::exclude_own_thread();
+            uploader.run();
+            sampler::forget_own_thread();
+        })
         .map_err(Error::Spawn)?;
 
     let collector = Collector {
@@ -375,6 +383,7 @@ fn launch(config: &Config, sink: Box<dyn Sink>) -> Result<Probe, Error> {
         counters: Arc::clone(&counters),
         period: config.period,
         period_nanos: config.period_nanos(),
+        clock: config.clock,
         // Fast enough that the 512-slot buffer does not fill between drains.
         tick: Duration::from_millis(if config.hz > 200 { 20 } else { 100 }),
         keep_empty_windows: config.keep_empty_windows,
@@ -384,7 +393,11 @@ fn launch(config: &Config, sink: Box<dyn Sink>) -> Result<Probe, Error> {
     // uploader thread; it is detached at that point and exits on its own.
     let collector = std::thread::Builder::new()
         .name("miatu-probe".to_owned())
-        .spawn(move || collector.run())
+        .spawn(move || {
+            sampler::exclude_own_thread();
+            collector.run();
+            sampler::forget_own_thread();
+        })
         .map_err(Error::Spawn)?;
 
     Ok(Probe {

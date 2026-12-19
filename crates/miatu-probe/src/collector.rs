@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::pprof::{Stack, Window};
 use crate::ring::MAX_DEPTH;
-use crate::sampler::{self, Sampler};
+use crate::sampler::{self, Clock, Sampler};
 use crate::stackmap;
 use crate::stats::{Counters, bump};
 
@@ -89,6 +89,7 @@ pub(crate) struct Collector {
     pub(crate) counters: Arc<Counters>,
     pub(crate) period: Duration,
     pub(crate) period_nanos: u64,
+    pub(crate) clock: Clock,
     pub(crate) tick: Duration,
     pub(crate) keep_empty_windows: bool,
 }
@@ -128,8 +129,15 @@ impl Collector {
                 let used = cpu
                     .zip(window_cpu)
                     .map(|(now, then)| now.saturating_sub(then));
-                let period_nanos =
-                    effective_period(self.period_nanos, used, ticks.saturating_sub(window_ticks));
+                // A wall-clock tick is exactly one period of one thread's time.
+                let period_nanos = match self.clock {
+                    Clock::Cpu => effective_period(
+                        self.period_nanos,
+                        used,
+                        ticks.saturating_sub(window_ticks),
+                    ),
+                    Clock::Wall => self.period_nanos,
+                };
                 window_cpu = cpu;
                 window_ticks = ticks;
                 if !stacks.is_empty() || self.keep_empty_windows {
@@ -137,6 +145,7 @@ impl Collector {
                         start: window_start.0,
                         duration: elapsed,
                         period_nanos,
+                        clock: self.clock,
                         stacks,
                     };
                     // Never wait for the uploader: a full queue costs this window.
@@ -149,6 +158,7 @@ impl Collector {
             if stopping {
                 return;
             }
+            self.sampler.refresh_threads();
 
             let age = stack_map_read.elapsed();
             let missed = self.sampler.take_stack_miss();

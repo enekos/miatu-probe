@@ -14,9 +14,11 @@ pub(crate) struct Counts {
 pub(crate) struct Sampler;
 
 impl Sampler {
-    pub(crate) fn start(_hz: u32) -> Result<Self, Disabled> {
+    pub(crate) fn start(_hz: u32, _clock: Clock) -> Result<Self, Disabled> {
         Err(Disabled::Unsupported)
     }
+
+    pub(crate) fn refresh_threads(&mut self) {}
 
     pub(crate) fn halt(&mut self) {}
 
@@ -34,6 +36,19 @@ impl Sampler {
         false
     }
 }
+
+/// What the sampling timer counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clock {
+    /// Process CPU time.
+    Cpu,
+    /// Wall time, per thread (Linux).
+    Wall,
+}
+
+pub(crate) fn exclude_own_thread() {}
+
+pub(crate) fn forget_own_thread() {}
 
 pub(crate) fn thread_key() -> usize {
     0

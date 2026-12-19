@@ -2,6 +2,7 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::Disabled;
+use crate::sampler::Clock;
 
 pub(crate) const DEFAULT_HZ: u32 = 99;
 pub(crate) const MAX_HZ: u32 = 1000;
@@ -47,6 +48,7 @@ pub struct Config {
     pub(crate) revision: Option<String>,
     pub(crate) repository: Option<String>,
     pub(crate) hz: u32,
+    pub(crate) clock: Clock,
     pub(crate) period: Duration,
     pub(crate) quiet: bool,
     pub(crate) request_timeout: Duration,
@@ -76,6 +78,7 @@ impl Config {
             revision: None,
             repository: None,
             hz: DEFAULT_HZ,
+            clock: Clock::Cpu,
             period: DEFAULT_PERIOD,
             quiet: false,
             request_timeout: Duration::from_secs(10),
@@ -88,7 +91,7 @@ impl Config {
 
     /// Reads `MIATU_URL`, `MIATU_KEY`, `MIATU_PROJECT`, `MIATU_SERVICE`,
     /// `MIATU_VERSION`, `MIATU_ENV`, `MIATU_REVISION`, `MIATU_REPOSITORY`,
-    /// `MIATU_PROFILE_HZ`, `MIATU_PROFILE_PERIOD` and `MIATU_PROBE`.
+    /// `MIATU_PROFILE_HZ`, `MIATU_PROFILE_PERIOD`, `MIATU_PROFILE_CLOCK` and `MIATU_PROBE`.
     ///
     /// Never fails: an unset, empty or unparsable variable keeps its default.
     pub fn from_env() -> Self {
@@ -117,6 +120,9 @@ impl Config {
         config.repository = get("MIATU_REPOSITORY");
         if let Some(hz) = get("MIATU_PROFILE_HZ").and_then(|v| v.parse::<u32>().ok()) {
             config = config.hz(hz);
+        }
+        if get("MIATU_PROFILE_CLOCK").is_some_and(|v| v.eq_ignore_ascii_case("wall")) {
+            config.clock = Clock::Wall;
         }
         if let Some(seconds) = get("MIATU_PROFILE_PERIOD").and_then(|v| v.parse::<f64>().ok())
             && seconds.is_finite()
@@ -178,6 +184,16 @@ impl Config {
     /// CPU samples per second of process CPU time, clamped to 1..=1000.
     pub fn hz(mut self, hz: u32) -> Self {
         self.hz = hz.clamp(1, MAX_HZ);
+        self
+    }
+
+    /// What the timer counts: CPU time (default) or, on Linux, wall time per
+    /// thread (`MIATU_PROFILE_CLOCK=wall`). Wall-clock profiles show where
+    /// threads wait as well as where they run; each sampled thread costs
+    /// `hz` signals a second, idle or not, and its blocking system calls see
+    /// `EINTR` more often.
+    pub fn clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
         self
     }
 

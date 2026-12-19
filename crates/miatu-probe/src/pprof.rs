@@ -15,6 +15,8 @@ pub(crate) struct Window {
     pub(crate) duration: Duration,
     /// Nanoseconds of CPU one sample stands for, as measured for this window.
     pub(crate) period_nanos: u64,
+    /// `cpu` or `wall` profile.
+    pub(crate) clock: crate::sampler::Clock,
     pub(crate) stacks: Vec<Stack>,
 }
 
@@ -132,6 +134,10 @@ pub(crate) fn build(
     executable: &str,
 ) -> Profile {
     let mut strings = Interner::new();
+    let kind = match window.clock {
+        crate::sampler::Clock::Cpu => "cpu",
+        crate::sampler::Clock::Wall => "wall",
+    };
     let mut profile = Profile {
         sample_types: vec![
             ValueType {
@@ -139,12 +145,12 @@ pub(crate) fn build(
                 unit: strings.intern("count"),
             },
             ValueType {
-                kind: strings.intern("cpu"),
+                kind: strings.intern(kind),
                 unit: strings.intern("nanoseconds"),
             },
         ],
         period_type: ValueType {
-            kind: strings.intern("cpu"),
+            kind: strings.intern(kind),
             unit: strings.intern("nanoseconds"),
         },
         period: to_i64(window.period_nanos),
@@ -429,6 +435,7 @@ mod tests {
             start: SystemTime::UNIX_EPOCH,
             duration: Duration::from_secs(1),
             period_nanos: 1,
+            clock: crate::sampler::Clock::Cpu,
             stacks: vec![stack(&[0x5000], id, 2), stack(&[0x5000], 0, 1)],
         };
         let profile = build(&window, |_| Vec::new().into(), &[], "/bin/app");
@@ -459,6 +466,7 @@ mod tests {
             start: SystemTime::UNIX_EPOCH + Duration::from_secs(5),
             duration: Duration::from_secs(2),
             period_nanos: 10_000_000,
+            clock: crate::sampler::Clock::Cpu,
             stacks: vec![
                 stack(&[0x1000, 0x2001, 0x9001], 0, 3),
                 stack(&[0x2000, 0x9001], 0, 1),
@@ -520,6 +528,7 @@ mod tests {
             start: SystemTime::UNIX_EPOCH,
             duration: Duration::from_secs(1),
             period_nanos: 1,
+            clock: crate::sampler::Clock::Cpu,
             stacks: vec![stack(&[0x5000, 0x6000], 0, 1)],
         };
         let profile = build(&window, |_| Vec::new().into(), &[], "/bin/app");
