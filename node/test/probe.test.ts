@@ -30,7 +30,7 @@ test('without a URL, a key or a sink the probe is inert', async () => {
 
 test('a started probe rotates windows into the sink and reports its counters', async () => {
   const sink = memorySink();
-  const handle = probe.start({ sink, profilePeriodSeconds: 0.5, service: 'probe-test' });
+  const handle = probe.start({ sink, profilePeriodSeconds: 0.5, service: 'probe-test', signals: [] });
   assert.equal(handle.active, true);
   assert.equal(probe.start({ sink: memorySink() }), handle, 'a second start returns the running probe');
 
@@ -66,7 +66,7 @@ test('a started probe rotates windows into the sink and reports its counters', a
 
 test('flush ends the current window early and profiling goes on', async () => {
   const sink = memorySink();
-  const handle = probe.start({ sink, profilePeriodSeconds: 3600 });
+  const handle = probe.start({ sink, profilePeriodSeconds: 3600, signals: [] });
   await spinFor(200);
   await handle.flush();
   assert.equal(sink.batches.length, 1);
@@ -81,7 +81,7 @@ test('without console.profile the probe falls back to stop and start', async () 
   console.profile = () => undefined;
   const sink = memorySink();
   try {
-    const handle = probe.start({ sink, profilePeriodSeconds: 0.3 });
+    const handle = probe.start({ sink, profilePeriodSeconds: 0.3, signals: [] });
     assert.equal(handle.stats().rotation, 'stop-start');
     await spinFor(700);
     await handle.stop();
@@ -104,6 +104,7 @@ test('a throwing sink is counted and never reaches the caller', async () => {
       stats: () => ({ uploadsOk: 0, uploadsFailed: 0, dropped: 0, queued: 0, queuedBytes: 0 }),
     },
     logger: () => undefined,
+    signals: [],
   });
   await spinFor(100);
   await handle.flush();

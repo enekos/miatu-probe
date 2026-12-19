@@ -42,7 +42,11 @@ test('the 70/30 workload is reported within 7 points, with .ts paths and lines',
       },
     });
     assert.equal(result.code, 0, result.stderr);
-    assert.equal(result.stderr, '');
+    assert.deepEqual(result.stderr.trim().split('\n'), [
+      '[miatu-probe] profiling service=burn project=demo project env=test revision=abc123 to ' +
+        `${server.origin}: cpu at 99 Hz, 2 s windows`,
+      '[miatu-probe] first profile delivered',
+    ]);
     assert.ok(server.requests.length >= 3, `uploads: ${server.requests.length}`);
 
     for (const request of server.requests) {
@@ -116,15 +120,16 @@ test('the 70/30 workload is reported within 7 points, with .ts paths and lines',
 test('without MIATU_URL or MIATU_KEY, or with MIATU_PROBE=off, nothing is sent', async () => {
   const server = await fakeServer();
   try {
-    const cases: Array<Record<string, string>> = [
-      { MIATU_KEY: 'k' },
-      { MIATU_URL: server.origin },
-      { MIATU_URL: server.origin, MIATU_KEY: 'k', MIATU_PROBE: 'off' },
+    const cases: Array<[Record<string, string>, string]> = [
+      [{}, ''],
+      [{ MIATU_KEY: 'k' }, '[miatu-probe] the probe stays off: MIATU_URL is not set\n'],
+      [{ MIATU_URL: server.origin }, '[miatu-probe] the probe stays off: MIATU_KEY is not set\n'],
+      [{ MIATU_URL: server.origin, MIATU_KEY: 'k', MIATU_PROBE: 'off' }, ''],
     ];
-    for (const env of cases) {
+    for (const [env, stderr] of cases) {
       const result = await runNode(BURN_SCRIPT, { nodeArgs: REGISTER, env: { ...env, BURN_SECONDS: '0.3' } });
       assert.equal(result.code, 0, result.stderr);
-      assert.equal(result.stderr, '');
+      assert.equal(result.stderr, stderr);
     }
     assert.equal(server.requests.length, 0);
   } finally {
@@ -158,8 +163,10 @@ test('with the server down the application runs, exits 0 and is not delayed', as
   console.log(`server down: wall ${result.wallMs.toFixed(0)} ms for ${elapsedMs} ms of work`);
   assert.equal(result.code, 0, result.stderr);
   assert.ok(result.wallMs - elapsedMs < 1500);
-  assert.equal(result.stderr.trim().split('\n').length, 1, `one notice, not one per failure: ${result.stderr}`);
-  assert.match(result.stderr, /^\[miatu-probe\] the server cannot be reached/);
+  const notices = result.stderr.trim().split('\n');
+  assert.equal(notices.length, 2, `the start line and one notice, not one per failure: ${result.stderr}`);
+  assert.match(notices[0] ?? '', /^\[miatu-probe\] profiling service=/);
+  assert.match(notices[1] ?? '', /^\[miatu-probe\] the server cannot be reached/);
 });
 
 test('an application with its own SIGTERM handler still gets the signal, and the window is flushed', async () => {

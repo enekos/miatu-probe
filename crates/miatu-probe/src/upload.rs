@@ -182,6 +182,8 @@ pub(crate) struct Uploader {
     pub(crate) request_timeout: Duration,
     pub(crate) flush_timeout: Duration,
     pub(crate) backoff: Backoff,
+    /// Says on stderr, once, when the first profile is taken.
+    pub(crate) announce_first_delivery: bool,
 }
 
 impl Uploader {
@@ -241,6 +243,18 @@ impl Uploader {
             match self.sink.deliver(batch, timeout) {
                 Delivery::Accepted => {
                     bump(&self.counters.uploads_ok, 1);
+                    if self.announce_first_delivery {
+                        static LOGGED_FIRST: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        let stats = self.counters.snapshot();
+                        crate::stats::log_once(
+                            &LOGGED_FIRST,
+                            format_args!(
+                                "first profile delivered ({} samples so far, {} dropped)",
+                                stats.samples_taken, stats.samples_dropped
+                            ),
+                        );
+                    }
                     self.backoff.reset();
                     queue.pop();
                 }
@@ -262,7 +276,7 @@ impl Uploader {
 /// Window to gzip-compressed pprof; `None` when it would exceed the size the
 /// server accepts or compression fails.
 fn encode(window: &Window, symbolizer: &mut Symbolizer, executable: &str) -> Option<Vec<u8>> {
-    let images = stackmap::images();
+    let images = stackmap::images_with_build_ids();
     let profile = pprof::build(
         window,
         |address| symbolizer.resolve(address),
@@ -279,7 +293,10 @@ fn encode(window: &Window, symbolizer: &mut Symbolizer, executable: &str) -> Opt
         Compression::default(),
     );
     gzip.write_all(&raw).ok()?;
-    gzip.finish().ok()
+    let mut body = gzip.finish().ok()?;
+    // The queue limits `len`; spare capacity would be held uncounted.
+    body.shrink_to_fit();
+    Some(body)
 }
 
 /// `now + wait`, or a day from now when that does not fit an `Instant`.

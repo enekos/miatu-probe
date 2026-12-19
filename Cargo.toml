@@ -16,6 +16,9 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 libc = "0.2.170"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 ureq = { version = "3.6", default-features = false }
+tracing = { version = "0.1.41", default-features = false, features = ["std"] }
+tracing-core = { version = "0.1.33", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.19", default-features = false, features = ["registry", "std"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

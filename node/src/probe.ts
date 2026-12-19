@@ -5,6 +5,8 @@
 import { gzip } from 'node:zlib';
 import {
   defaultServiceName,
+  describe,
+  gitAt,
   profilesEndpoint,
   resolveConfig,
   type Logger,
@@ -12,8 +14,10 @@ import {
   type ProbeOptions,
 } from './config.js';
 import { convertProfile, scriptUrls, type CpuProfile } from './convert.js';
-import { encodeProfile } from './pprof.js';
+import { startRecording, stopRecording, takeTimeline, type Timeline } from './operations.js';
+import { encodeProfile, type PprofProfile } from './pprof.js';
 import { startInspectorProfiler, type CpuProfiler, type RotationMode } from './profiler.js';
+import { heapProfile, heapUrls, Signals, BLOCKING_MICROS } from './signals.js';
 import { HttpSink, type ProfileSink } from './sink.js';
 import { findRepositoryRoot, SourceResolver } from './sources.js';
 import { PROBE_NAME, PROBE_VERSION } from './version.js';
@@ -112,6 +116,8 @@ async function buildProfile(
   startEpochMs: number,
   intervalMicros: number,
   sources: SourceResolver,
+  timeline: Timeline,
+  loopDelay?: { lagMicros: number; blockingMicros: number },
 ): Promise<BuiltProfile | undefined> {
   await sources.prepare(scriptUrls(profile));
   const converted = convertProfile({
@@ -120,17 +126,33 @@ async function buildProfile(
     intervalMicros,
     frames: sources,
     ownUrlPrefix: OWN_URL_PREFIX,
+    timeline,
+    ...(loopDelay === undefined ? {} : { loopDelay }),
   });
   if (converted.samples === 0) return { body: new Uint8Array(0), samples: 0 };
-  const encoded = encodeProfile(converted.pprof);
+  return pack(converted.pprof, converted.samples);
+}
+
+/**
+ * `bytes` in an ArrayBuffer of its own size. zlib hands back views into its
+ * 64 KiB output chunk: a 300-byte GC profile queued while the server is down
+ * would hold all 64 KiB, uncounted by the queue's byte limit.
+ */
+export function exact(bytes: Uint8Array): Uint8Array {
+  return bytes.byteLength === bytes.buffer.byteLength ? bytes : new Uint8Array(bytes);
+}
+
+async function pack(pprof: PprofProfile, samples: number): Promise<BuiltProfile | undefined> {
+  const encoded = encodeProfile(pprof);
   if (encoded.byteLength > MAX_PROFILE_BYTES) return undefined;
-  return { body: await gzipAsync(encoded), samples: converted.samples };
+  return { body: exact(await gzipAsync(encoded)), samples };
 }
 
 class RunningProbe implements ProbeHandle {
   private readonly sink: ProfileSink;
   private readonly sources = new SourceResolver({ root: findRepositoryRoot(process.cwd()) });
   private profiler: CpuProfiler | undefined;
+  private signals: Signals | undefined;
   private timer: NodeJS.Timeout | undefined;
   private work: Promise<void> = Promise.resolve();
   private pendingRotations = 0;
@@ -216,6 +238,9 @@ class RunningProbe implements ProbeHandle {
         await this.rotate(true);
         await this.sink.flush(FLUSH_TIMEOUT_MS);
       } finally {
+        stopRecording();
+        this.signals?.close();
+        this.signals = undefined;
         this.profiler?.close();
         this.profiler = undefined;
         this.onStopped();
@@ -236,7 +261,16 @@ class RunningProbe implements ProbeHandle {
   private begin(): void {
     try {
       this.profiler = startInspectorProfiler(this.config.intervalMicros);
+      startRecording();
       this.rotation = this.profiler.mode;
+      if (this.config.signals.size > 0) {
+        try {
+          this.signals = new Signals(this.config.signals);
+        } catch (error) {
+          this.errors++;
+          this.log('signals', `loop, GC and heap profiles are off: ${String(error)}`);
+        }
+      }
       this.windowStartMs = Date.now();
     } catch (error) {
       this.errors++;
@@ -270,9 +304,34 @@ class RunningProbe implements ProbeHandle {
     if (profiler === undefined) return;
     const startEpochMs = this.windowStartMs;
     const profile = final ? profiler.stop() : profiler.rotate();
+    const timeline = takeTimeline();
     this.windowStartMs = Date.now();
+    const durationMs = (profile.endTime - profile.startTime) / 1000;
+    const signals = this.signals?.take(startEpochMs, durationMs);
 
-    const built = await buildProfile(profile, startEpochMs, this.config.intervalMicros, this.sources);
+    const built = await buildProfile(profile, startEpochMs, this.config.intervalMicros, this.sources, timeline);
+    this.send('cpu', built, startEpochMs, durationMs);
+    if (signals === undefined) return;
+    if (signals.lagMicros !== undefined) {
+      const loop = await buildProfile(profile, startEpochMs, this.config.intervalMicros, this.sources, timeline, {
+        lagMicros: signals.lagMicros,
+        blockingMicros: BLOCKING_MICROS,
+      });
+      this.send('loop_delay_time', loop, startEpochMs, durationMs);
+    }
+    if (signals.gc !== undefined) {
+      this.send('gc_time', await pack(signals.gc, signals.gc.samples.length), startEpochMs, durationMs);
+    }
+    if (signals.heap !== undefined) {
+      await this.sources.prepare(heapUrls(signals.heap));
+      const heap = heapProfile(signals.heap, startEpochMs, durationMs, this.sources);
+      if (heap.samples.length > 0) {
+        this.send('inuse_space', await pack(heap, heap.samples.length), startEpochMs, durationMs);
+      }
+    }
+  }
+
+  private send(kind: string, built: BuiltProfile | undefined, startEpochMs: number, durationMs: number): void {
     if (built === undefined) {
       this.droppedHere++;
       this.log('too-large', 'a profile over 16 MiB was dropped');
@@ -280,13 +339,8 @@ class RunningProbe implements ProbeHandle {
     }
     if (built.samples === 0) return;
     this.profiles++;
-    this.samples += built.samples;
-    this.sink.push({
-      body: built.body,
-      startEpochMs,
-      durationMs: (profile.endTime - profile.startTime) / 1000,
-      samples: built.samples,
-    });
+    if (kind === 'cpu') this.samples += built.samples;
+    this.sink.push({ body: built.body, kind, startEpochMs, durationMs, samples: built.samples });
   }
 }
 
@@ -302,8 +356,11 @@ export function start(options: ProbeOptions = {}): ProbeHandle {
   try {
     if (current !== undefined) return current;
     const log = onceLogger(options.logger ?? stderrLogger);
-    const result = resolveConfig(process.env, options, () =>
-      defaultServiceName(process.env, process.argv[1]),
+    const result = resolveConfig(
+      process.env,
+      options,
+      () => defaultServiceName(process.env, process.argv[1]),
+      gitAt(process.cwd()),
     );
     if (result.kind === 'off') {
       if (!result.silent) log('off', `the probe stays off: ${result.reason}`);
@@ -312,7 +369,10 @@ export function start(options: ProbeOptions = {}): ProbeHandle {
     const probe: RunningProbe = new RunningProbe(result.config, log, () => {
       if (current === probe) current = undefined;
     });
-    if (probe.active) current = probe;
+    if (probe.active) {
+      current = probe;
+      if (result.config.sink === undefined) log('started', describe(result.config));
+    }
     return probe;
   } catch {
     return INERT_HANDLE;
@@ -331,9 +391,12 @@ export async function profileFor(ms: number, options: ProfileForOptions = {}): P
   const intervalMicros = Math.round(MICROS_PER_SECOND / (options.hz ?? DEFAULT_HZ));
   const startEpochMs = Date.now();
   const profiler = startInspectorProfiler(intervalMicros);
+  const recordingHere = current === undefined;
+  if (recordingHere) startRecording();
   try {
     await new Promise<void>((resolve) => setTimeout(resolve, ms));
     const profile = profiler.stop();
+    const timeline = recordingHere ? takeTimeline() : undefined;
     const sources = new SourceResolver({ root: findRepositoryRoot(process.cwd()) });
     await sources.prepare(scriptUrls(profile));
     const { pprof } = convertProfile({
@@ -342,9 +405,11 @@ export async function profileFor(ms: number, options: ProfileForOptions = {}): P
       intervalMicros,
       frames: sources,
       ownUrlPrefix: OWN_URL_PREFIX,
+      ...(timeline === undefined ? {} : { timeline }),
     });
     return await gzipAsync(encodeProfile(pprof));
   } finally {
+    if (recordingHere) stopRecording();
     profiler.close();
   }
 }

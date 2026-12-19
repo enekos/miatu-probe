@@ -15,8 +15,19 @@ pub(crate) struct Window {
     pub(crate) duration: Duration,
     /// Nanoseconds of CPU one sample stands for, as measured for this window.
     pub(crate) period_nanos: u64,
-    /// Frames leaf first: the interrupted program counter, then return addresses.
-    pub(crate) stacks: Vec<(Box<[usize]>, u64)>,
+    /// `cpu` or `wall` profile.
+    pub(crate) clock: crate::sampler::Clock,
+    pub(crate) stacks: Vec<Stack>,
+}
+
+/// One distinct stack of a window and how often it was sampled.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Stack {
+    /// Leaf first: the interrupted program counter, then return addresses.
+    pub(crate) frames: Box<[usize]>,
+    /// The request label's id ([`crate::labels`]); 0 for none.
+    pub(crate) operation: u64,
+    pub(crate) count: u64,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -43,6 +54,8 @@ pub(crate) struct ValueType {
 pub(crate) struct Sample {
     pub(crate) location_ids: Vec<u64>,
     pub(crate) values: Vec<i64>,
+    /// (key, value) string-table indices.
+    pub(crate) labels: Vec<(i64, i64)>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -52,6 +65,7 @@ pub(crate) struct Mapping {
     pub(crate) memory_limit: u64,
     pub(crate) file_offset: u64,
     pub(crate) filename: i64,
+    pub(crate) build_id: i64,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -121,6 +135,10 @@ pub(crate) fn build(
     executable: &str,
 ) -> Profile {
     let mut strings = Interner::new();
+    let kind = match window.clock {
+        crate::sampler::Clock::Cpu => "cpu",
+        crate::sampler::Clock::Wall => "wall",
+    };
     let mut profile = Profile {
         sample_types: vec![
             ValueType {
@@ -128,12 +146,12 @@ pub(crate) fn build(
                 unit: strings.intern("count"),
             },
             ValueType {
-                kind: strings.intern("cpu"),
+                kind: strings.intern(kind),
                 unit: strings.intern("nanoseconds"),
             },
         ],
         period_type: ValueType {
-            kind: strings.intern("cpu"),
+            kind: strings.intern(kind),
             unit: strings.intern("nanoseconds"),
         },
         period: to_i64(window.period_nanos),
@@ -150,7 +168,14 @@ pub(crate) fn build(
     let mut mapping_ids: HashMap<usize, u64> = HashMap::new();
     let mut catch_all: Option<u64> = None;
 
-    for (stack, count) in &window.stacks {
+    let operation_key = strings.intern("operation");
+    let mut operation_names: HashMap<u64, Option<i64>> = HashMap::new();
+    for Stack {
+        frames: stack,
+        operation,
+        count,
+    } in &window.stacks
+    {
         let mut ids = Vec::with_capacity(stack.len());
         for (index, frame) in stack.iter().enumerate() {
             let address = lookup_address(*frame, index);
@@ -194,11 +219,14 @@ pub(crate) fn build(
                             memory_limit: to_u64(image.end),
                             file_offset: image.offset,
                             filename: strings.intern(&image.path),
+                            build_id: strings.intern(&image.build_id),
                         });
                         next
                     })
                 }
-                None if lines.is_empty() => {
+                // Outside every known image (vdso, JIT, an image mapped
+                // since the snapshot): the executable's catch-all mapping.
+                None => {
                     let next = to_u64(profile.mappings.len()) + 1;
                     *catch_all.get_or_insert_with(|| {
                         profile.mappings.push(Mapping {
@@ -207,11 +235,11 @@ pub(crate) fn build(
                             memory_limit: u64::MAX,
                             file_offset: 0,
                             filename: strings.intern(executable),
+                            build_id: 0,
                         });
                         next
                     })
                 }
-                None => 0,
             };
 
             let id = to_u64(profile.locations.len()) + 1;
@@ -225,9 +253,15 @@ pub(crate) fn build(
             ids.push(id);
         }
         let count = to_i64(*count);
+        let label = *operation_names
+            .entry(*operation)
+            .or_insert_with(|| crate::labels::name(*operation).map(|name| strings.intern(&name)));
         profile.samples.push(Sample {
             location_ids: ids,
             values: vec![count, count.saturating_mul(profile.period)],
+            labels: label
+                .map(|value| vec![(operation_key, value)])
+                .unwrap_or_default(),
         });
     }
 
@@ -317,6 +351,12 @@ impl Profile {
             e.message(2, |m| {
                 m.packed(1, sample.location_ids.iter().copied());
                 m.packed(2, sample.values.iter().map(|v| v.cast_unsigned()));
+                for (key, value) in &sample.labels {
+                    m.message(3, |l| {
+                        l.int(1, *key);
+                        l.int(2, *value);
+                    });
+                }
             });
         }
         for mapping in &self.mappings {
@@ -326,6 +366,7 @@ impl Profile {
                 m.uint(3, mapping.memory_limit);
                 m.uint(4, mapping.file_offset);
                 m.int(5, mapping.filename);
+                m.int(7, mapping.build_id);
             });
         }
         for location in &self.locations {
@@ -384,6 +425,38 @@ mod tests {
         );
     }
 
+    fn stack(frames: &[usize], operation: u64, count: u64) -> Stack {
+        Stack {
+            frames: frames.into(),
+            operation,
+            count,
+        }
+    }
+
+    #[test]
+    fn a_labelled_stack_carries_its_operation() {
+        let id = crate::labels::intern("pprof-test GET /jobs");
+        let window = Window {
+            start: SystemTime::UNIX_EPOCH,
+            duration: Duration::from_secs(1),
+            period_nanos: 1,
+            clock: crate::sampler::Clock::Cpu,
+            stacks: vec![stack(&[0x5000], id, 2), stack(&[0x5000], 0, 1)],
+        };
+        let profile = build(&window, |_| Vec::new().into(), &[], "/bin/app");
+        let text = |index: i64| profile.strings[usize::try_from(index).unwrap()].as_str();
+        let labels: Vec<Vec<(&str, &str)>> = profile
+            .samples
+            .iter()
+            .map(|s| s.labels.iter().map(|(k, v)| (text(*k), text(*v))).collect())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![vec![("operation", "pprof-test GET /jobs")], vec![]]
+        );
+        assert!(String::from_utf8_lossy(&profile.encode()).contains("pprof-test GET /jobs"));
+    }
+
     fn frame(name: &str, file: Option<&str>, line: u32) -> Frame {
         Frame {
             name: name.to_owned(),
@@ -398,9 +471,10 @@ mod tests {
             start: SystemTime::UNIX_EPOCH + Duration::from_secs(5),
             duration: Duration::from_secs(2),
             period_nanos: 10_000_000,
+            clock: crate::sampler::Clock::Cpu,
             stacks: vec![
-                (vec![0x1000, 0x2001, 0x9001].into_boxed_slice(), 3),
-                (vec![0x2000, 0x9001].into_boxed_slice(), 1),
+                stack(&[0x1000, 0x2001, 0x9001], 0, 3),
+                stack(&[0x2000, 0x9001], 0, 1),
             ],
         };
         let images = [Image {
@@ -408,6 +482,7 @@ mod tests {
             end: 0xa000,
             offset: 0x40,
             path: "/lib/libx.so".to_owned(),
+            build_id: "abc123".to_owned(),
         }];
         let profile = build(
             &window,
@@ -439,7 +514,11 @@ mod tests {
         assert_eq!(profile.functions.len(), 2);
         assert_eq!(profile.locations[0].lines.len(), 2);
         assert_eq!(profile.locations[0].lines[0].line, 7);
-        assert_eq!(profile.locations[0].mapping_id, 0);
+        assert_eq!(
+            profile.locations[0].mapping_id, 1,
+            "outside every image: catch-all"
+        );
+        assert_eq!(text(profile.mappings[0].filename), "/bin/app");
         assert_eq!(
             profile.locations[1].lines[0].function_id,
             profile.locations[0].lines[1].function_id
@@ -448,9 +527,10 @@ mod tests {
         let unresolved = &profile.locations[2];
         assert_eq!(unresolved.address, 0x9000);
         assert!(unresolved.lines.is_empty());
-        assert_eq!(unresolved.mapping_id, 1);
-        assert_eq!(profile.mappings[0].memory_start, 0x9000);
-        assert_eq!(text(profile.mappings[0].filename), "/lib/libx.so");
+        assert_eq!(unresolved.mapping_id, 2);
+        assert_eq!(profile.mappings[1].memory_start, 0x9000);
+        assert_eq!(text(profile.mappings[1].filename), "/lib/libx.so");
+        assert_eq!(text(profile.mappings[1].build_id), "abc123");
     }
 
     #[test]
@@ -459,7 +539,8 @@ mod tests {
             start: SystemTime::UNIX_EPOCH,
             duration: Duration::from_secs(1),
             period_nanos: 1,
-            stacks: vec![(vec![0x5000, 0x6000].into_boxed_slice(), 1)],
+            clock: crate::sampler::Clock::Cpu,
+            stacks: vec![stack(&[0x5000, 0x6000], 0, 1)],
         };
         let profile = build(&window, |_| Vec::new().into(), &[], "/bin/app");
         assert_eq!(profile.mappings.len(), 1);

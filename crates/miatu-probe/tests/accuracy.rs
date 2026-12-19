@@ -157,6 +157,100 @@ fn seventy_thirty_split_is_reported_within_five_points() {
 }
 
 #[test]
+fn a_labelled_thread_is_reported_under_its_operation() {
+    let _guard = ONE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    let sink = MemorySink::new();
+    let config = Config::new()
+        .hz(HZ)
+        .period(Duration::from_secs(3600))
+        .quiet(true);
+    let probe = miatu_probe::start_with_sink(config, sink.clone()).unwrap();
+    if support::skipped_under_emulation(&probe) {
+        return;
+    }
+    let labelled = std::thread::spawn(|| {
+        let _op = miatu_probe::operation("GET /hot");
+        workload::burn_for(1, Duration::from_secs(2));
+    });
+    // `burn_for` runs its rounds on a thread of its own: label inside it.
+    labelled.join().unwrap();
+    std::thread::spawn(|| workload::burn_rounds_labelled(Duration::from_secs(2), "GET /labelled"))
+        .join()
+        .unwrap();
+    workload::burn_for(1, Duration::from_secs(1));
+    probe.stop();
+
+    let profile = pprof::decode_gzipped(&sink.take().pop().unwrap());
+    let labelled = profile.total_for_operation("GET /labelled") as f64;
+    let plain = profile.total_for_operation("") as f64;
+    let share = 100.0 * labelled / (labelled + plain);
+    println!("labelled={labelled:.0} unlabelled={plain:.0} share={share:.1}%");
+    // Two seconds labelled against three unlabelled (the guard on the
+    // spawning thread does not reach `burn_for`'s own worker).
+    assert!((share - 40.0).abs() <= 8.0, "labelled share {share:.1}%");
+    assert_eq!(profile.total_for_operation("GET /hot"), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn sleep_in_wall_test(duration: Duration) {
+    std::thread::sleep(duration);
+    std::hint::black_box(());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wall_clock_sees_a_sleeping_thread_as_much_as_a_busy_one() {
+    let _guard = ONE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    let sink = MemorySink::new();
+    let config = Config::new()
+        .hz(HZ)
+        .clock(miatu_probe::Clock::Wall)
+        .period(Duration::from_secs(3600))
+        .quiet(true);
+    let probe = miatu_probe::start_with_sink(config, sink.clone()).unwrap();
+    if support::skipped_under_emulation(&probe) {
+        return;
+    }
+    assert_eq!(probe.disabled_reason(), None);
+    // The collector arms a timer for a new thread within a tick (100 ms).
+    let sleeper = std::thread::spawn(|| sleep_in_wall_test(Duration::from_secs(3)));
+    let burner = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(1));
+        workload::burn_for(1, Duration::from_secs(3))
+    });
+    sleeper.join().unwrap();
+    burner.join().unwrap();
+    probe.stop();
+
+    let profile = pprof::decode_gzipped(&sink.take().pop().unwrap());
+    assert_eq!(
+        profile.sample_types[1],
+        ("wall".to_owned(), "nanoseconds".to_owned())
+    );
+    let slept = profile.total_through("sleep_in_wall_test") as f64 / 1e9;
+    let burned = profile.total_through("workload::round") as f64 / 1e9;
+    println!("wall: slept={slept:.2}s burned={burned:.2}s");
+    assert!((2.4..=3.3).contains(&slept), "sleeping thread: {slept:.2}s");
+    assert!(
+        (2.4..=3.3).contains(&burned),
+        "burning thread: {burned:.2}s"
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn wall_clock_is_refused_off_linux() {
+    let _guard = ONE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    let config = Config::new().clock(miatu_probe::Clock::Wall).quiet(true);
+    let probe = miatu_probe::start_with_sink(config, MemorySink::new()).unwrap();
+    assert_eq!(
+        probe.disabled_reason(),
+        Some(miatu_probe::Disabled::WallClockUnsupported)
+    );
+}
+
+#[test]
 fn profile_for_returns_one_profile_without_a_network() {
     let _guard = ONE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
     let worker = std::thread::spawn(|| workload::burn_for(1, Duration::from_millis(1500)));
@@ -174,6 +268,23 @@ fn profile_for_returns_one_profile_without_a_network() {
     let gzipped = profiled.unwrap();
     let profile = pprof::decode_gzipped(&gzipped);
     assert!(profile.total_through("workload::burn_hot") > 0);
+    // The executable's mapping carries its build id (GNU note or LC_UUID).
+    let exe = std::env::current_exe().unwrap();
+    let exe = exe.to_string_lossy();
+    let own = profile.mappings.iter().find(|m| m.filename == exe);
+    assert!(
+        own.is_some_and(|m| m.build_id.len() >= 32),
+        "{exe}: {:#?}",
+        profile.mappings
+    );
+    for sample in &profile.samples {
+        for id in &sample.location_ids {
+            assert_ne!(
+                profile.locations[id].mapping_id, 0,
+                "a location without a mapping"
+            );
+        }
+    }
     assert!(profile.period >= 1_000_000_000 / 99);
 
     // Nothing running: still one (empty) profile, and the sampler is free again.

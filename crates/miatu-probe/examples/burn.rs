@@ -8,7 +8,8 @@
 //!
 //! Options: `--seconds N` (default 10) or `--rounds N` for a fixed amount of
 //! work per thread, `--threads N` (default 2), `--memory` to profile into
-//! memory instead of the network. The probe is configured from the
+//! memory instead of the network, `--labels a,b` to label worker `i` with
+//! the operation `labels[i % n]`. The probe is configured from the
 //! environment and flushed before exit.
 
 #[path = "../tests/support/workload.rs"]
@@ -25,6 +26,7 @@ struct Options {
     rounds: Option<u64>,
     threads: usize,
     memory: bool,
+    labels: Vec<String>,
 }
 
 fn options() -> Result<Options, String> {
@@ -33,6 +35,7 @@ fn options() -> Result<Options, String> {
         rounds: None,
         threads: 2,
         memory: false,
+        labels: Vec::new(),
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -49,6 +52,10 @@ fn options() -> Result<Options, String> {
                     usize::try_from(number("--threads")?).map_err(|e| e.to_string())?
             }
             "--memory" => options.memory = true,
+            "--labels" => {
+                let list = args.next().ok_or("--labels needs a list")?;
+                options.labels = list.split(',').map(str::to_owned).collect();
+            }
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -85,7 +92,11 @@ fn main() -> ExitCode {
     let clock = Instant::now();
     let rounds = match options.rounds {
         Some(rounds) => workload::burn_rounds(options.threads, rounds),
-        None => workload::burn_for(options.threads, Duration::from_secs(options.seconds)),
+        None => workload::burn_for_labelled(
+            options.threads,
+            Duration::from_secs(options.seconds),
+            &options.labels,
+        ),
     };
     let wall = clock.elapsed();
 
