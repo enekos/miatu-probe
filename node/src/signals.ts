@@ -216,7 +216,7 @@ export function heapProfile(
   durationMs: number,
   frames: FrameLocator,
 ): PprofProfile {
-  const tables = new Tables();
+  const tables = new Tables(frames);
   const samples: PprofSample[] = [];
   const walk = (node: HeapNode, callers: readonly number[]): void => {
     const { functionName, url, lineNumber, columnNumber } = node.callFrame;
@@ -225,7 +225,13 @@ export function heapProfile(
     if (!isRoot) {
       const position =
         url === '' ? { filename: '', line: 0 } : frames.position(url, Math.max(lineNumber, 0), Math.max(columnNumber, 0));
-      const location = tables.location(functionName || '(anonymous)', position.filename, position.line, position.line);
+      const location = tables.location(
+        functionName || '(anonymous)',
+        position.filename,
+        position.line,
+        position.line,
+        tables.mapping(url),
+      );
       stack = [location, ...callers].slice(0, MAX_HEAP_DEPTH);
       if (node.selfSize > 0) {
         samples.push({ locationIds: stack, values: [1, node.selfSize], labels: [] });
@@ -242,6 +248,7 @@ export function heapProfile(
     samples,
     locations: tables.locations,
     functions: tables.functions,
+    mappings: tables.mappings,
     ...timing(startEpochMs, durationMs),
     periodType: { type: 'space', unit: 'bytes' },
     period: HEAP_SAMPLING_INTERVAL,

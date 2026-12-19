@@ -66,8 +66,23 @@ The pprof message:
   `(garbage collector)`, `(program)`.
 - An address that could not be symbolised is a `Location` with `address` and
   a `mapping_id`, no `Line`. `address` is the program counter for the leaf
-  and the return address minus one for every other frame. Mappings carry no
-  `build_id` yet, so the server cannot symbolise them later.
+  and the return address minus one for every other frame.
+- Every `Location` of a Rust profile, and every one of a Node frame in a
+  script, has a `mapping_id`. A `Mapping` carries `filename` (field 5: the
+  image path for Rust, the generated script's path for Node) and `build_id`
+  (field 7, string index), lowercase hex without separators where the
+  runtime has one:
+  - Rust on Linux: the GNU build-id note of each loaded ELF object
+    (`dl_iterate_phdr`, `PT_NOTE`, `NT_GNU_BUILD_ID`). Most toolchains link
+    with `--build-id`; if a binary has none, add
+    `-C link-arg=-Wl,--build-id`.
+  - Rust on macOS: each image's `LC_UUID`, 32 hex digits. dyld's image list
+    also gives the mapping's address range, which `/proc/self/maps` gives on
+    Linux.
+  - Node: the script's debug id, from a `//# debugId=…` comment at its end
+    or the `debugId` field of its source map; empty when neither is there.
+  Rust addresses outside every image (vdso, JIT code) use a catch-all
+  mapping named after the executable, without a build id.
 - Sample labels (string): `thread`, `trace_id`, `span_id`, `operation`. All
   optional. No other label is stored. `operation` names the request or job
   the sample ran under (see "Request labels" below); the server filters every

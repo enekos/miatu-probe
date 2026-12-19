@@ -268,6 +268,23 @@ fn profile_for_returns_one_profile_without_a_network() {
     let gzipped = profiled.unwrap();
     let profile = pprof::decode_gzipped(&gzipped);
     assert!(profile.total_through("workload::burn_hot") > 0);
+    // The executable's mapping carries its build id (GNU note or LC_UUID).
+    let exe = std::env::current_exe().unwrap();
+    let exe = exe.to_string_lossy();
+    let own = profile.mappings.iter().find(|m| m.filename == exe);
+    assert!(
+        own.is_some_and(|m| m.build_id.len() >= 32),
+        "{exe}: {:#?}",
+        profile.mappings
+    );
+    for sample in &profile.samples {
+        for id in &sample.location_ids {
+            assert_ne!(
+                profile.locations[id].mapping_id, 0,
+                "a location without a mapping"
+            );
+        }
+    }
     assert!(profile.period >= 1_000_000_000 / 99);
 
     // Nothing running: still one (empty) profile, and the sampler is free again.

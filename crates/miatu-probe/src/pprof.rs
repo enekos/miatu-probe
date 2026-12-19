@@ -65,6 +65,7 @@ pub(crate) struct Mapping {
     pub(crate) memory_limit: u64,
     pub(crate) file_offset: u64,
     pub(crate) filename: i64,
+    pub(crate) build_id: i64,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -218,11 +219,14 @@ pub(crate) fn build(
                             memory_limit: to_u64(image.end),
                             file_offset: image.offset,
                             filename: strings.intern(&image.path),
+                            build_id: strings.intern(&image.build_id),
                         });
                         next
                     })
                 }
-                None if lines.is_empty() => {
+                // Outside every known image (vdso, JIT, an image mapped
+                // since the snapshot): the executable's catch-all mapping.
+                None => {
                     let next = to_u64(profile.mappings.len()) + 1;
                     *catch_all.get_or_insert_with(|| {
                         profile.mappings.push(Mapping {
@@ -231,11 +235,11 @@ pub(crate) fn build(
                             memory_limit: u64::MAX,
                             file_offset: 0,
                             filename: strings.intern(executable),
+                            build_id: 0,
                         });
                         next
                     })
                 }
-                None => 0,
             };
 
             let id = to_u64(profile.locations.len()) + 1;
@@ -362,6 +366,7 @@ impl Profile {
                 m.uint(3, mapping.memory_limit);
                 m.uint(4, mapping.file_offset);
                 m.int(5, mapping.filename);
+                m.int(7, mapping.build_id);
             });
         }
         for location in &self.locations {
@@ -477,6 +482,7 @@ mod tests {
             end: 0xa000,
             offset: 0x40,
             path: "/lib/libx.so".to_owned(),
+            build_id: "abc123".to_owned(),
         }];
         let profile = build(
             &window,
@@ -508,7 +514,11 @@ mod tests {
         assert_eq!(profile.functions.len(), 2);
         assert_eq!(profile.locations[0].lines.len(), 2);
         assert_eq!(profile.locations[0].lines[0].line, 7);
-        assert_eq!(profile.locations[0].mapping_id, 0);
+        assert_eq!(
+            profile.locations[0].mapping_id, 1,
+            "outside every image: catch-all"
+        );
+        assert_eq!(text(profile.mappings[0].filename), "/bin/app");
         assert_eq!(
             profile.locations[1].lines[0].function_id,
             profile.locations[0].lines[1].function_id
@@ -517,9 +527,10 @@ mod tests {
         let unresolved = &profile.locations[2];
         assert_eq!(unresolved.address, 0x9000);
         assert!(unresolved.lines.is_empty());
-        assert_eq!(unresolved.mapping_id, 1);
-        assert_eq!(profile.mappings[0].memory_start, 0x9000);
-        assert_eq!(text(profile.mappings[0].filename), "/lib/libx.so");
+        assert_eq!(unresolved.mapping_id, 2);
+        assert_eq!(profile.mappings[1].memory_start, 0x9000);
+        assert_eq!(text(profile.mappings[1].filename), "/lib/libx.so");
+        assert_eq!(text(profile.mappings[1].build_id), "abc123");
     }
 
     #[test]

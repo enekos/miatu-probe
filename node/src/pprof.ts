@@ -27,7 +27,16 @@ export interface PprofLine {
 
 export interface PprofLocation {
   readonly id: number;
+  /** 0: no mapping (a frame of the runtime). */
+  readonly mappingId?: number;
   readonly lines: readonly PprofLine[];
+}
+
+/** A script the profile has frames of: its path and, when its source map has one, its debug id. */
+export interface PprofMapping {
+  readonly id: number;
+  readonly filename: string;
+  readonly buildId: string;
 }
 
 export interface PprofFunction {
@@ -42,6 +51,7 @@ export interface PprofProfile {
   readonly samples: readonly PprofSample[];
   readonly locations: readonly PprofLocation[];
   readonly functions: readonly PprofFunction[];
+  readonly mappings?: readonly PprofMapping[];
   readonly timeNanos: bigint;
   readonly durationNanos: bigint;
   readonly periodType: PprofValueType;
@@ -161,6 +171,7 @@ class StringTable {
 
 const PROFILE_SAMPLE_TYPE = 1;
 const PROFILE_SAMPLE = 2;
+const PROFILE_MAPPING = 3;
 const PROFILE_LOCATION = 4;
 const PROFILE_FUNCTION = 5;
 const PROFILE_STRING_TABLE = 6;
@@ -194,9 +205,17 @@ export function encodeProfile(profile: PprofProfile): Uint8Array {
       }
     });
   }
+  for (const mapping of profile.mappings ?? []) {
+    out.message(PROFILE_MAPPING, (writer) => {
+      writer.uint(1, mapping.id);
+      writer.uint(5, strings.id(mapping.filename));
+      writer.uint(7, strings.id(mapping.buildId));
+    });
+  }
   for (const location of profile.locations) {
     out.message(PROFILE_LOCATION, (writer) => {
       writer.uint(1, location.id);
+      writer.uint(2, location.mappingId ?? 0);
       for (const line of location.lines) {
         writer.message(4, (lineWriter) => {
           lineWriter.uint(1, line.functionId);

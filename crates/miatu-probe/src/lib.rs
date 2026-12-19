@@ -50,6 +50,7 @@
 //! calls that are not restartable can return `EINTR` more often, as under any
 //! signal-based profiler.
 
+mod buildid;
 mod collector;
 mod config;
 mod http;

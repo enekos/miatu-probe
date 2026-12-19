@@ -262,7 +262,7 @@ impl Uploader {
 /// Window to gzip-compressed pprof; `None` when it would exceed the size the
 /// server accepts or compression fails.
 fn encode(window: &Window, symbolizer: &mut Symbolizer, executable: &str) -> Option<Vec<u8>> {
-    let images = stackmap::images();
+    let images = stackmap::images_with_build_ids();
     let profile = pprof::build(
         window,
         |address| symbolizer.resolve(address),

@@ -5,6 +5,7 @@ import type {
   PprofFunction,
   PprofLabel,
   PprofLocation,
+  PprofMapping,
   PprofProfile,
   PprofSample,
 } from './pprof.js';
@@ -42,6 +43,8 @@ export interface FrameLocator {
   position(url: string, line: number, column?: number): FramePosition;
   /** Lines in the script, when known. */
   lineCount(url: string): number | undefined;
+  /** The script as a pprof mapping: its path and its source map's debug id. */
+  script?(url: string): { readonly filename: string; readonly debugId?: string } | undefined;
 }
 
 export interface ConvertOptions {
@@ -105,10 +108,26 @@ export function apportion(total: number, weights: readonly number[]): number[] {
 export class Tables {
   readonly functions: PprofFunction[] = [];
   readonly locations: PprofLocation[] = [];
+  readonly mappings: PprofMapping[] = [];
   private readonly functionIds = new Map<string, number>();
   private readonly locationIds = new Map<string, number>();
+  private readonly mappingIds = new Map<string, number>();
 
-  location(name: string, filename: string, startLine: number, line: number): number {
+  constructor(private readonly frames?: FrameLocator) {}
+
+  /** The mapping of a script URL; 0 for frames of no script. */
+  mapping(url: string): number {
+    if (url === '') return 0;
+    const known = this.mappingIds.get(url);
+    if (known !== undefined) return known;
+    const script = this.frames?.script?.(url);
+    const id = this.mappings.length + 1;
+    this.mappings.push({ id, filename: script?.filename ?? url, buildId: script?.debugId ?? '' });
+    this.mappingIds.set(url, id);
+    return id;
+  }
+
+  location(name: string, filename: string, startLine: number, line: number, mappingId = 0): number {
     const functionKey = `${name}\u0000${filename}\u0000${startLine}`;
     let functionId = this.functionIds.get(functionKey);
     if (functionId === undefined) {
@@ -120,7 +139,7 @@ export class Tables {
     let locationId = this.locationIds.get(locationKey);
     if (locationId === undefined) {
       locationId = this.locations.length + 1;
-      this.locations.push({ id: locationId, lines: [{ functionId, line }] });
+      this.locations.push({ id: locationId, mappingId, lines: [{ functionId, line }] });
       this.locationIds.set(locationKey, locationId);
     }
     return locationId;
@@ -210,7 +229,7 @@ export function convertProfile(options: ConvertOptions): ConvertedProfile {
     for (const child of node.children ?? []) parents.set(child, node.id);
   }
 
-  const tables = new Tables();
+  const tables = new Tables(frames);
   const frameLocations = new Map<number, number | undefined>();
   const isRoot = (node: CpuProfileNode): boolean =>
     !parents.has(node.id) && node.callFrame.functionName === ROOT_FRAME_NAME;
@@ -230,7 +249,13 @@ export function convertProfile(options: ConvertOptions): ConvertedProfile {
     let location: number | undefined;
     if (!isRoot(node)) {
       const position = start(node);
-      location = tables.location(functionName(node), position.filename, position.line, position.line);
+      location = tables.location(
+        functionName(node),
+        position.filename,
+        position.line,
+        position.line,
+        tables.mapping(node.callFrame.url),
+      );
     }
     frameLocations.set(node.id, location);
     return location;
@@ -328,10 +353,10 @@ export function convertProfile(options: ConvertOptions): ConvertedProfile {
         const sampled = frames.position(url, generatedLine, generatedLine === lineNumber ? columnNumber : undefined);
         if (sampled.filename === position.filename && sampled.line >= position.line) line = sampled.line;
       }
-      const leafLocation = tables.location(name, position.filename, position.line, line);
+      const leafLocation = tables.location(name, position.filename, position.line, line, tables.mapping(url));
       emit([leafLocation, ...callers], counts[index] ?? 0, micros[index] ?? 0, labels);
     });
-    const startLocation = tables.location(name, position.filename, position.line, position.line);
+    const startLocation = tables.location(name, position.filename, position.line, position.line, tables.mapping(url));
     emit([startLocation, ...callers], counts[ticks.length] ?? 0, micros[ticks.length] ?? 0, labels);
   }
 
@@ -354,6 +379,7 @@ export function convertProfile(options: ConvertOptions): ConvertedProfile {
       samples,
       locations: tables.locations,
       functions: tables.functions,
+      mappings: tables.mappings,
       timeNanos: BigInt(Math.round(options.startEpochMs)) * 1_000_000n,
       durationNanos: BigInt(Math.max(Math.round(profile.endTime - profile.startTime), 0)) * 1000n,
       periodType: { type: kind, unit: 'nanoseconds' },
