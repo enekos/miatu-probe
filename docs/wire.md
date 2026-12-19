@@ -137,13 +137,23 @@ Environment first, code overrides it.
 | --- | --- | --- |
 | `MIATU_URL` | none: the probe stays off | server origin |
 | `MIATU_KEY` | none: the probe stays off | an ingest key of the project (`mik_…`) |
-| `MIATU_PROJECT` | `default` | project name |
+| `MIATU_PROJECT` | the repository's name (from `MIATU_REPOSITORY`, CI variables or `.git`), else `default` | project name |
 | `MIATU_SERVICE` | binary or package name | |
-| `MIATU_VERSION`, `MIATU_ENV`, `MIATU_REVISION`, `MIATU_REPOSITORY` | unset | identity, as above |
+| `MIATU_REVISION` | a CI commit variable (`GITHUB_SHA`, `CI_COMMIT_SHA`, `CIRCLE_SHA1`, `BUILDKITE_COMMIT`, `VERCEL_GIT_COMMIT_SHA`, `RENDER_GIT_COMMIT`, `RAILWAY_GIT_COMMIT_SHA`, `SOURCE_VERSION`, `GIT_COMMIT`, `COMMIT_SHA`), else `HEAD` of the `.git` at or above the working directory | identity, as above |
+| `MIATU_REPOSITORY` | `GITHUB_SERVER_URL/GITHUB_REPOSITORY`, `CI_PROJECT_URL`, `CIRCLE_REPOSITORY_URL`, `BUILDKITE_REPO`, else the `origin` remote unless it carries credentials | |
+| `MIATU_VERSION`, `MIATU_ENV` | unset (`env`: `production`) | identity, as above |
 | `MIATU_PROFILE_HZ` | `99` | CPU sampling rate, 1 to 1000 |
 | `MIATU_PROFILE_PERIOD` | `60` | seconds per uploaded window, fractions allowed |
+| `MIATU_PROFILE_CLOCK` | `cpu` | Rust: `wall` samples every thread on wall time (Linux only); profiles are of kind `wall` |
 | `MIATU_PROFILE_SIGNALS` | `loop,gc,heap` | Node: profiles sent beside CPU; `none` for CPU only |
 | `MIATU_PROBE` | `on` | `off` disables everything |
+
+## What a probe says
+
+On stderr, once each: a line when it starts (service, project, environment,
+revision, server, rate, window), `first profile delivered` after the first
+accepted upload, and a line naming the reason when it cannot start. A probe
+with neither `MIATU_URL` nor `MIATU_KEY` says nothing.
 
 ## What a probe must never do
 

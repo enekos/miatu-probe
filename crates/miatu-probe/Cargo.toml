@@ -1,6 +1,11 @@
 [package]
 name = "miatu-probe"
-description = "Continuous CPU profiling probe for miatu: frame-pointer sampling, in-process symbolisation, pprof upload"
+description = "Continuous profiling probe for miatu: frame-pointer sampling, in-process symbolisation, pprof upload"
+readme = "../../README.md"
+documentation = "https://docs.rs/miatu-probe"
+keywords = ["profiling", "pprof", "continuous-profiling", "flamegraph", "observability"]
+categories = ["development-tools::profiling"]
+include = ["src/**/*.rs", "examples/**/*.rs", "tests/**/*.rs"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

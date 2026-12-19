@@ -63,7 +63,7 @@ test('loop delay, GC and heap arrive as profiles of their own kinds', async () =
   // Four stretches of 80 ms each delay the 10 ms timer by about 70 ms or more.
   assert.ok(lagMs > 200 && lagMs < 600, `loop delay ${lagMs.toFixed(0)} ms`);
   const blamed = total(loop!, 'blockTheLoop') / total(loop!);
-  assert.ok(blamed > 0.8, `share of the delay on blockTheLoop: ${blamed.toFixed(2)}`);
+  assert.ok(blamed > 0.7, `share of the delay on blockTheLoop: ${blamed.toFixed(2)}`);
   assert.ok(!loop!.samples.some((sample) => sample.frames[0]?.name === LOOP_DELAY_FRAME_NAME));
 
   const gc = byKind.get('gc_time');

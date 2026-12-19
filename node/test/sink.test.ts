@@ -107,7 +107,7 @@ for (const status of [400, 401, 403, 413]) {
       sink.push(batch('next window'));
       await until(() => sink.stats().uploadsOk === 1);
       assert.deepEqual(sink.stats(), { uploadsOk: 1, uploadsFailed: 1, dropped: 1, queued: 0, queuedBytes: 0 });
-      assert.deepEqual(logs, [`http-${status}`]);
+      assert.deepEqual(logs, [`http-${status}`, 'first-delivery']);
     } finally {
       await server.close();
     }

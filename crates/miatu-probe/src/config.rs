@@ -116,8 +116,17 @@ impl Config {
         }
         config.version = get("MIATU_VERSION");
         config.environment = get("MIATU_ENV");
-        config.revision = get("MIATU_REVISION");
-        config.repository = get("MIATU_REPOSITORY");
+        config.revision = get("MIATU_REVISION")
+            .or_else(|| first_of(&get, REVISION_VARIABLES))
+            .or_else(git::revision);
+        config.repository = get("MIATU_REPOSITORY")
+            .or_else(|| ci_repository(&get))
+            .or_else(git::origin);
+        if get("MIATU_PROJECT").is_none()
+            && let Some(name) = config.repository.as_deref().and_then(repository_name)
+        {
+            config.project = name;
+        }
         if let Some(hz) = get("MIATU_PROFILE_HZ").and_then(|v| v.parse::<u32>().ok()) {
             config = config.hz(hz);
         }
@@ -280,6 +289,158 @@ impl Config {
     }
 }
 
+/// Commit variables CI systems and hosts set, most specific first.
+const REVISION_VARIABLES: &[&str] = &[
+    "GITHUB_SHA",
+    "CI_COMMIT_SHA",
+    "CIRCLE_SHA1",
+    "BUILDKITE_COMMIT",
+    "VERCEL_GIT_COMMIT_SHA",
+    "RENDER_GIT_COMMIT",
+    "RAILWAY_GIT_COMMIT_SHA",
+    "SOURCE_VERSION",
+    "GIT_COMMIT",
+    "COMMIT_SHA",
+];
+
+fn first_of(get: &impl Fn(&str) -> Option<String>, names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| get(name))
+}
+
+/// The repository URL a CI system names.
+fn ci_repository(get: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    if let Some(repository) = get("GITHUB_REPOSITORY") {
+        let server = get("GITHUB_SERVER_URL").unwrap_or_else(|| "https://github.com".to_owned());
+        return Some(format!("{}/{repository}", server.trim_end_matches('/')));
+    }
+    first_of(
+        get,
+        &[
+            "CI_PROJECT_URL",
+            "CIRCLE_REPOSITORY_URL",
+            "BUILDKITE_REPO",
+            "VERCEL_GIT_REPO_SLUG",
+        ],
+    )
+}
+
+/// `acme/api.git`, `git@github.com:acme/api.git` and `https://…/api` are `api`.
+pub(crate) fn repository_name(repository: &str) -> Option<String> {
+    let last = repository
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()?
+        .trim_end_matches(".git");
+    (!last.is_empty()).then(|| last.to_owned())
+}
+
+/// The checkout the process runs in, read from `.git` without running git.
+mod git {
+    use std::path::{Path, PathBuf};
+
+    const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+    fn read(path: &Path) -> Option<String> {
+        let meta = std::fs::metadata(path).ok()?;
+        if meta.len() > MAX_FILE_BYTES {
+            return None;
+        }
+        std::fs::read_to_string(path).ok()
+    }
+
+    /// The `.git` directory at or above the working directory; a worktree's
+    /// `.git` file is followed to its own directory.
+    pub(super) fn directory() -> Option<PathBuf> {
+        let mut at = std::env::current_dir().ok()?;
+        loop {
+            let candidate = at.join(".git");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+            if candidate.is_file() {
+                let text = read(&candidate)?;
+                let target = text.strip_prefix("gitdir:")?.trim();
+                return Some(at.join(target));
+            }
+            if !at.pop() {
+                return None;
+            }
+        }
+    }
+
+    /// The commit `HEAD` points at.
+    pub(super) fn revision() -> Option<String> {
+        let git = directory()?;
+        let head = read(&git.join("HEAD"))?;
+        let head = head.trim();
+        let Some(reference) = head.strip_prefix("ref:").map(str::trim) else {
+            return valid(head);
+        };
+        // A worktree keeps refs in the common directory.
+        let common =
+            read(&git.join("commondir")).map_or_else(|| git.clone(), |dir| git.join(dir.trim()));
+        for base in [&git, &common] {
+            if let Some(sha) = read(&base.join(reference)) {
+                return valid(sha.trim());
+            }
+            if let Some(packed) = read(&base.join("packed-refs")) {
+                let found = packed.lines().find_map(|line| {
+                    let (sha, name) = line.split_once(' ')?;
+                    (name == reference).then(|| sha.to_owned())
+                });
+                if let Some(sha) = found {
+                    return valid(&sha);
+                }
+            }
+        }
+        None
+    }
+
+    /// The `origin` remote's URL.
+    pub(super) fn origin() -> Option<String> {
+        let git = directory()?;
+        let common =
+            read(&git.join("commondir")).map_or_else(|| git.clone(), |dir| git.join(dir.trim()));
+        let config = read(&common.join("config"))?;
+        let mut in_origin = false;
+        for line in config.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_origin = line == "[remote \"origin\"]";
+            } else if in_origin && let Some(url) = line.strip_prefix("url") {
+                let url = url.trim_start().strip_prefix('=')?.trim();
+                // Credentials never leave the process.
+                return (!url.contains('@') || url.starts_with("git@")).then(|| url.to_owned());
+            }
+        }
+        None
+    }
+
+    fn valid(sha: &str) -> Option<String> {
+        (sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then(|| sha.to_owned())
+    }
+}
+
+/// One line saying what a started probe sends where.
+pub(crate) fn describe(config: &Config, origin: &str) -> String {
+    let short = |v: &Option<String>| {
+        v.as_deref()
+            .map_or_else(|| "-".to_owned(), |v| v.chars().take(12).collect())
+    };
+    let clock = match config.clock {
+        Clock::Cpu => "cpu",
+        Clock::Wall => "wall",
+    };
+    format!(
+        "profiling service={} project={} env={} revision={} to {origin}: {clock} at {} Hz, {:.0} s windows",
+        config.service,
+        config.project,
+        config.environment.as_deref().unwrap_or("production"),
+        short(&config.revision),
+        config.hz,
+        config.period.as_secs_f64(),
+    )
+}
+
 pub(crate) fn probe_name() -> &'static str {
     PROBE_NAME
 }
@@ -328,7 +489,6 @@ mod tests {
         assert!(config.enabled);
         assert_eq!(config.url, None);
         assert_eq!(config.key, None);
-        assert_eq!(config.project, "default");
         assert_eq!(config.hz, 99);
         assert_eq!(config.period, Duration::from_secs(60));
         assert!(!config.service.is_empty());
@@ -360,6 +520,62 @@ mod tests {
                  &repository=https%3A%2F%2Fgithub.com%2Fa%2Fb%3Fx%3D1%26y%3D2&probe=miatu-probe-rust%2F{}",
                 env!("CARGO_PKG_VERSION")
             )
+        );
+    }
+
+    #[test]
+    fn revision_repository_and_project_default_from_ci() {
+        let config = env(&[
+            ("GITHUB_SHA", "0123456789abcdef0123456789abcdef01234567"),
+            ("GITHUB_REPOSITORY", "acme/api"),
+        ]);
+        assert_eq!(
+            config.revision.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert_eq!(
+            config.repository.as_deref(),
+            Some("https://github.com/acme/api")
+        );
+        assert_eq!(config.project, "api");
+
+        let config = env(&[
+            ("CIRCLE_SHA1", "abc"),
+            ("MIATU_REVISION", "def"),
+            ("MIATU_PROJECT", "core"),
+            ("CI_PROJECT_URL", "https://gitlab.com/acme/web"),
+        ]);
+        assert_eq!(config.revision.as_deref(), Some("def"));
+        assert_eq!(config.project, "core");
+        assert_eq!(
+            config.repository.as_deref(),
+            Some("https://gitlab.com/acme/web")
+        );
+    }
+
+    #[test]
+    fn repository_names() {
+        for (url, name) in [
+            ("git@github.com:acme/api.git", "api"),
+            ("https://github.com/acme/api/", "api"),
+            ("api", "api"),
+        ] {
+            assert_eq!(repository_name(url).as_deref(), Some(name));
+        }
+        assert_eq!(repository_name(""), None);
+    }
+
+    #[test]
+    fn this_checkout_is_found_without_git() {
+        // The tests run inside the repository, unless it is mounted without
+        // its `.git` (a container).
+        if git::directory().is_none_or(|dir| !dir.exists()) {
+            return;
+        }
+        let revision = git::revision();
+        assert!(
+            revision.as_ref().is_some_and(|r| r.len() == 40),
+            "{revision:?}"
         );
     }
 

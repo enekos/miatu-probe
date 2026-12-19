@@ -278,9 +278,21 @@ pub fn start(config: Config) -> Result<Probe, Error> {
         Ok(http::HttpSink::new(endpoint, key))
     });
     match sink {
-        Ok(sink) => launch(&config, Box::new(sink)),
+        Ok(sink) => {
+            let probe = launch(&config, Box::new(sink), true)?;
+            if probe.is_active() {
+                let origin = config.url.as_deref().unwrap_or_default();
+                log_once(
+                    &LOGGED,
+                    format_args!("{}", config::describe(&config, origin)),
+                );
+            }
+            Ok(probe)
+        }
         Err(reason) => {
-            if !matches!(reason, Disabled::MissingUrl | Disabled::MissingKey) {
+            // A probe nobody configured stays quiet; half a configuration is a mistake.
+            let unconfigured = config.url.is_none() && config.key.is_none();
+            if !unconfigured {
                 log_once(&LOGGED, format_args!("not started: {reason}"));
             }
             Ok(Probe::inert(reason))
@@ -299,7 +311,7 @@ pub fn start_with_sink(config: Config, sink: impl Sink) -> Result<Probe, Error> 
     if !config.enabled {
         return Ok(Probe::inert(Disabled::Off));
     }
-    launch(&config, Box::new(sink))
+    launch(&config, Box::new(sink), false)
 }
 
 /// Samples this process at `hz` for `duration`, blocking the calling thread,
@@ -327,7 +339,7 @@ pub fn profile_for(duration: Duration, hz: u32) -> Result<Vec<u8>, Error> {
         .ok_or(Error::Unavailable(Disabled::Unsupported))
 }
 
-fn launch(config: &Config, sink: Box<dyn Sink>) -> Result<Probe, Error> {
+fn launch(config: &Config, sink: Box<dyn Sink>, announce: bool) -> Result<Probe, Error> {
     static LOGGED: AtomicBool = AtomicBool::new(false);
     // Checked before anything else touches signals: under Rosetta even the
     // sampler's start-up self-test is fatal.
@@ -367,6 +379,7 @@ fn launch(config: &Config, sink: Box<dyn Sink>) -> Result<Probe, Error> {
         request_timeout: config.request_timeout,
         flush_timeout: config.flush_timeout,
         backoff: Backoff::new(config.retry_min, config.retry_max, upload::seed()),
+        announce_first_delivery: announce,
     };
     let uploader = std::thread::Builder::new()
         .name("miatu-probe-up".to_owned())

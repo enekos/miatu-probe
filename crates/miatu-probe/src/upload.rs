@@ -182,6 +182,8 @@ pub(crate) struct Uploader {
     pub(crate) request_timeout: Duration,
     pub(crate) flush_timeout: Duration,
     pub(crate) backoff: Backoff,
+    /// Says on stderr, once, when the first profile is taken.
+    pub(crate) announce_first_delivery: bool,
 }
 
 impl Uploader {
@@ -241,6 +243,18 @@ impl Uploader {
             match self.sink.deliver(batch, timeout) {
                 Delivery::Accepted => {
                     bump(&self.counters.uploads_ok, 1);
+                    if self.announce_first_delivery {
+                        static LOGGED_FIRST: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        let stats = self.counters.snapshot();
+                        crate::stats::log_once(
+                            &LOGGED_FIRST,
+                            format_args!(
+                                "first profile delivered ({} samples so far, {} dropped)",
+                                stats.samples_taken, stats.samples_dropped
+                            ),
+                        );
+                    }
                     self.backoff.reset();
                     queue.pop();
                 }

@@ -5,6 +5,8 @@
 import { gzip } from 'node:zlib';
 import {
   defaultServiceName,
+  describe,
+  gitAt,
   profilesEndpoint,
   resolveConfig,
   type Logger,
@@ -345,8 +347,11 @@ export function start(options: ProbeOptions = {}): ProbeHandle {
   try {
     if (current !== undefined) return current;
     const log = onceLogger(options.logger ?? stderrLogger);
-    const result = resolveConfig(process.env, options, () =>
-      defaultServiceName(process.env, process.argv[1]),
+    const result = resolveConfig(
+      process.env,
+      options,
+      () => defaultServiceName(process.env, process.argv[1]),
+      gitAt(process.cwd()),
     );
     if (result.kind === 'off') {
       if (!result.silent) log('off', `the probe stays off: ${result.reason}`);
@@ -355,7 +360,10 @@ export function start(options: ProbeOptions = {}): ProbeHandle {
     const probe: RunningProbe = new RunningProbe(result.config, log, () => {
       if (current === probe) current = undefined;
     });
-    if (probe.active) current = probe;
+    if (probe.active) {
+      current = probe;
+      if (result.config.sink === undefined) log('started', describe(result.config));
+    }
     return probe;
   } catch {
     return INERT_HANDLE;

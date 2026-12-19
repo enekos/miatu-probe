@@ -233,6 +233,7 @@ export class HttpSink implements ProfileSink {
 
     if (status !== undefined && status >= 200 && status < 300) {
       this.uploadsOk++;
+      if (this.uploadsOk === 1) this.log('first-delivery', 'first profile delivered');
       this.consecutiveFailures = 0;
       return { kind: 'done' };
     }

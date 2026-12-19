@@ -2,7 +2,7 @@
  * Probe configuration: environment first, code overrides it. The only place
  * the environment is read.
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { ALL_SIGNALS, type SignalKind } from './signals.js';
 import type { ProfileSink } from './sink.js';
@@ -117,10 +117,129 @@ export function defaultServiceName(env: Environment, entryScript: string | undef
   return path.basename(entryScript, path.extname(entryScript)) || 'node';
 }
 
+/** Commit variables CI systems and hosts set, most specific first. */
+const REVISION_VARIABLES = [
+  'GITHUB_SHA',
+  'CI_COMMIT_SHA',
+  'CIRCLE_SHA1',
+  'BUILDKITE_COMMIT',
+  'VERCEL_GIT_COMMIT_SHA',
+  'RENDER_GIT_COMMIT',
+  'RAILWAY_GIT_COMMIT_SHA',
+  'SOURCE_VERSION',
+  'GIT_COMMIT',
+  'COMMIT_SHA',
+] as const;
+const MAX_GIT_FILE_BYTES = 1024 * 1024;
+
+function ciRepository(env: Environment): string | undefined {
+  const github = text(env['GITHUB_REPOSITORY']);
+  if (github !== undefined) {
+    const server = (text(env['GITHUB_SERVER_URL']) ?? 'https://github.com').replace(/\/+$/, '');
+    return `${server}/${github}`;
+  }
+  for (const name of ['CI_PROJECT_URL', 'CIRCLE_REPOSITORY_URL', 'BUILDKITE_REPO', 'VERCEL_GIT_REPO_SLUG']) {
+    const value = text(env[name]);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+/** `git@github.com:acme/api.git` and `https://github.com/acme/api/` are `api`. */
+export function repositoryName(repository: string): string | undefined {
+  const last = repository.replace(/\/+$/, '').split(/[/:]/).pop()?.replace(/\.git$/, '');
+  return last === undefined || last === '' ? undefined : last;
+}
+
+function readSmall(file: string): string | undefined {
+  try {
+    if (statSync(file).size > MAX_GIT_FILE_BYTES) return undefined;
+    return readFileSync(file, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+/** The `.git` directory at or above `from`; a worktree's `.git` file is followed. */
+function gitDirectory(from: string): string | undefined {
+  let directory = path.resolve(from);
+  for (;;) {
+    const candidate = path.join(directory, '.git');
+    try {
+      const info = statSync(candidate);
+      if (info.isDirectory()) return candidate;
+      const target = readSmall(candidate)?.match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+      return target === undefined ? undefined : path.resolve(directory, target);
+    } catch {
+      // Not here; the parent is next.
+    }
+    const parent = path.dirname(directory);
+    if (parent === directory) return undefined;
+    directory = parent;
+  }
+}
+
+function commonDirectory(git: string): string {
+  const common = readSmall(path.join(git, 'commondir'))?.trim();
+  return common === undefined ? git : path.resolve(git, common);
+}
+
+const SHA = /^[0-9a-f]{40,64}$/i;
+
+/** The commit `HEAD` of the checkout at or above `from` points at, read without running git. */
+export function gitRevision(from: string): string | undefined {
+  const git = gitDirectory(from);
+  if (git === undefined) return undefined;
+  const head = readSmall(path.join(git, 'HEAD'))?.trim();
+  if (head === undefined) return undefined;
+  if (!head.startsWith('ref:')) return SHA.test(head) ? head : undefined;
+  const reference = head.slice(4).trim();
+  for (const base of [git, commonDirectory(git)]) {
+    const loose = readSmall(path.join(base, reference))?.trim();
+    if (loose !== undefined) return SHA.test(loose) ? loose : undefined;
+    const packed = readSmall(path.join(base, 'packed-refs'));
+    const line = packed?.split('\n').find((entry) => entry.endsWith(` ${reference}`));
+    const sha = line?.split(' ')[0];
+    if (sha !== undefined && SHA.test(sha)) return sha;
+  }
+  return undefined;
+}
+
+/** The `origin` remote's URL, unless it carries credentials. */
+export function gitOrigin(from: string): string | undefined {
+  const git = gitDirectory(from);
+  if (git === undefined) return undefined;
+  const config = readSmall(path.join(commonDirectory(git), 'config'));
+  if (config === undefined) return undefined;
+  let inOrigin = false;
+  for (const raw of config.split('\n')) {
+    const line = raw.trim();
+    if (line.startsWith('[')) inOrigin = line === '[remote "origin"]';
+    else if (inOrigin && line.startsWith('url')) {
+      const url = line.replace(/^url\s*=\s*/, '');
+      return url.includes('@') && !url.startsWith('git@') ? undefined : url;
+    }
+  }
+  return undefined;
+}
+
+/** Where the checkout is looked for: the working directory. */
+export interface GitLookup {
+  readonly revision: () => string | undefined;
+  readonly origin: () => string | undefined;
+}
+
+export const NO_GIT: GitLookup = { revision: () => undefined, origin: () => undefined };
+
+export function gitAt(from: string): GitLookup {
+  return { revision: () => gitRevision(from), origin: () => gitOrigin(from) };
+}
+
 export function resolveConfig(
   env: Environment,
   options: ProbeOptions,
   serviceFallback: () => string,
+  git: GitLookup = NO_GIT,
 ): ConfigResult {
   const disabled = options.enabled === false || text(env['MIATU_PROBE'])?.toLowerCase() === 'off';
   if (disabled && options.enabled !== true) return { kind: 'off', reason: 'disabled', silent: true };
@@ -130,7 +249,9 @@ export function resolveConfig(
   let upstream: Upstream | undefined;
   if (options.sink === undefined) {
     if (url === undefined || key === undefined) {
-      return { kind: 'off', reason: 'MIATU_URL or MIATU_KEY is not set', silent: true };
+      // Nobody configured the probe: quiet. Half a configuration is a mistake: say so.
+      const reason = url === undefined ? 'MIATU_URL is not set' : 'MIATU_KEY is not set';
+      return { kind: 'off', reason, silent: url === undefined && key === undefined };
     }
     let parsed: URL;
     try {
@@ -158,8 +279,13 @@ export function resolveConfig(
   );
   const version = text(options.version) ?? text(env['MIATU_VERSION']);
   const environment = text(options.env) ?? text(env['MIATU_ENV']);
-  const revision = text(options.revision) ?? text(env['MIATU_REVISION']);
-  const repository = text(options.repository) ?? text(env['MIATU_REPOSITORY']);
+  const revision =
+    text(options.revision) ??
+    text(env['MIATU_REVISION']) ??
+    REVISION_VARIABLES.map((name) => text(env[name])).find((value) => value !== undefined) ??
+    git.revision();
+  const repository =
+    text(options.repository) ?? text(env['MIATU_REPOSITORY']) ?? ciRepository(env) ?? git.origin();
   const service = (text(options.service) ?? text(env['MIATU_SERVICE']) ?? serviceFallback()).slice(
     0,
     MAX_SERVICE_LENGTH,
@@ -170,7 +296,11 @@ export function resolveConfig(
     config: {
       signals: new Set(options.signals ?? parseSignals(env['MIATU_PROFILE_SIGNALS'])),
       identity: {
-        project: text(options.project) ?? text(env['MIATU_PROJECT']) ?? DEFAULT_PROJECT,
+        project:
+          text(options.project) ??
+          text(env['MIATU_PROJECT']) ??
+          (repository === undefined ? undefined : repositoryName(repository)) ??
+          DEFAULT_PROJECT,
         service,
         ...(version === undefined ? {} : { version }),
         ...(environment === undefined ? {} : { env: environment }),
@@ -183,6 +313,18 @@ export function resolveConfig(
       ...(options.sink === undefined ? {} : { sink: options.sink }),
     },
   };
+}
+
+/** One line saying what a started probe sends where. */
+export function describe(config: ProbeConfig): string {
+  const { identity } = config;
+  const where = config.upstream === undefined ? 'a custom sink' : config.upstream.origin;
+  const signals = config.signals.size === 0 ? '' : ` + ${[...config.signals].join(', ')}`;
+  return (
+    `profiling service=${identity.service} project=${identity.project} env=${identity.env ?? 'production'} ` +
+    `revision=${identity.revision?.slice(0, 12) ?? '-'} to ${where}: cpu at ` +
+    `${Math.round(MICROS_PER_SECOND / config.intervalMicros)} Hz${signals}, ${config.periodMs / 1000} s windows`
+  );
 }
 
 /** `{origin}/api/projects/{project}/profiles?service=…&runtime=node…` */
