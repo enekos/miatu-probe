@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::pprof::{Stack, Window};
-use crate::ring::MAX_DEPTH;
+use crate::ring::{self, MAX_DEPTH};
 use crate::sampler::{self, Clock, Sampler};
 use crate::stackmap;
 use crate::stats::{Counters, bump};
@@ -20,6 +20,25 @@ const STACK_MAP_INTERVAL: Duration = Duration::from_secs(1);
 const STACK_MAP_MIN_INTERVAL: Duration = Duration::from_millis(100);
 /// How far above the configured period a measured one is still believed.
 const MAX_PERIOD_STRETCH: u64 = 64;
+/// Shortest wait between drains of the sample buffer.
+const MIN_TICK: Duration = Duration::from_millis(5);
+/// How often wall-clock mode looks for threads that started or ended.
+const THREAD_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The wait between drains: `base`, shortened in wall-clock mode so that
+/// `threads` timers ticking at `hz` fill at most half the sample buffer
+/// between two drains. Every timed thread ticks, idle or not, so a process
+/// with a hundred threads at 99 Hz fills the buffer in about 40 ms.
+pub(crate) fn drain_interval(base: Duration, clock: Clock, threads: usize, hz: u32) -> Duration {
+    let per_second = threads.saturating_mul(usize::try_from(hz).unwrap_or(usize::MAX));
+    if clock == Clock::Cpu || per_second == 0 {
+        return base;
+    }
+    let budget = u64::try_from(ring::SLOTS / 2).unwrap_or(u64::MAX);
+    let per_second = u64::try_from(per_second).unwrap_or(u64::MAX);
+    let micros = budget.saturating_mul(1_000_000) / per_second;
+    Duration::from_micros(micros).clamp(MIN_TICK, base.max(MIN_TICK))
+}
 
 /// Nanoseconds of CPU one sample of a window stands for.
 ///
@@ -90,6 +109,7 @@ pub(crate) struct Collector {
     pub(crate) period: Duration,
     pub(crate) period_nanos: u64,
     pub(crate) clock: Clock,
+    pub(crate) hz: u32,
     pub(crate) tick: Duration,
     pub(crate) keep_empty_windows: bool,
 }
@@ -102,11 +122,17 @@ impl Collector {
         let mut window_cpu = sampler::process_cpu_nanos();
         let mut window_ticks = 0;
         let mut stack_map_read = Instant::now();
+        let mut threads_read = Instant::now();
 
         loop {
             // A message and a dropped sender both mean "stop".
             let stopping = !matches!(
-                self.stop.recv_timeout(self.tick),
+                self.stop.recv_timeout(drain_interval(
+                    self.tick,
+                    self.clock,
+                    self.sampler.timed_threads(),
+                    self.hz,
+                )),
                 Err(RecvTimeoutError::Timeout)
             );
             if stopping {
@@ -158,7 +184,10 @@ impl Collector {
             if stopping {
                 return;
             }
-            self.sampler.refresh_threads();
+            if threads_read.elapsed() >= THREAD_REFRESH_INTERVAL {
+                self.sampler.refresh_threads();
+                threads_read = Instant::now();
+            }
 
             let age = stack_map_read.elapsed();
             let missed = self.sampler.take_stack_miss();
@@ -189,6 +218,24 @@ impl Collector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wall_clock_drains_often_enough_for_its_threads() {
+        let base = Duration::from_millis(100);
+        assert_eq!(drain_interval(base, Clock::Cpu, 500, 99), base);
+        assert_eq!(drain_interval(base, Clock::Wall, 0, 99), base);
+        assert_eq!(drain_interval(base, Clock::Wall, 2, 99), base);
+        for threads in [10, 50, 120, 300, 512] {
+            let tick = drain_interval(base, Clock::Wall, threads, 99);
+            assert!(tick >= MIN_TICK && tick <= base, "{threads}: {tick:?}");
+            let per_tick = tick.as_secs_f64() * threads as f64 * 99.0;
+            assert!(
+                per_tick <= (ring::SLOTS / 2) as f64 + 1.0,
+                "{threads}: {per_tick}"
+            );
+        }
+        assert_eq!(drain_interval(base, Clock::Wall, 512, 1000), MIN_TICK);
+    }
 
     #[test]
     fn period_follows_measured_cpu_time_within_limits() {

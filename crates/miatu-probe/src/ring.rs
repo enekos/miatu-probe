@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Deepest stack recorded, in frames. The wire contract allows 512.
 pub(crate) const MAX_DEPTH: usize = 512;
-const SLOTS: usize = 512;
+pub(crate) const SLOTS: usize = 512;
 /// Slots a producer tries before it gives the sample up.
 const CLAIM_ATTEMPTS: usize = 4;
 

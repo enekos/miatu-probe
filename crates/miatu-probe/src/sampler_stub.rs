@@ -20,6 +20,10 @@ impl Sampler {
 
     pub(crate) fn refresh_threads(&mut self) {}
 
+    pub(crate) fn timed_threads(&self) -> usize {
+        0
+    }
+
     pub(crate) fn halt(&mut self) {}
 
     pub(crate) fn drain(&mut self, _scratch: &mut Vec<usize>, _visit: impl FnMut(&[usize], u64)) {}
