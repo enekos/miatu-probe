@@ -238,6 +238,41 @@ fn wall_clock_sees_a_sleeping_thread_as_much_as_a_busy_one() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn wall_clock_with_many_threads_keeps_every_sample() {
+    const SLEEPERS: usize = 120;
+    let _guard = ONE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    let config = Config::new()
+        .hz(99)
+        .clock(miatu_probe::Clock::Wall)
+        .period(Duration::from_secs(3600))
+        .quiet(true);
+    let probe = miatu_probe::start_with_sink(config, MemorySink::new()).unwrap();
+    if support::skipped_under_emulation(&probe) {
+        return;
+    }
+    assert_eq!(probe.disabled_reason(), None);
+    let sleepers: Vec<_> = (0..SLEEPERS)
+        .map(|_| std::thread::spawn(|| sleep_in_wall_test(Duration::from_secs(3))))
+        .collect();
+    for sleeper in sleepers {
+        sleeper.join().unwrap();
+    }
+    let stats = probe.stop();
+    println!(
+        "wall, {SLEEPERS} threads: taken={} dropped={}",
+        stats.samples_taken, stats.samples_dropped
+    );
+    assert!(stats.samples_taken > 0);
+    assert!(
+        stats.samples_dropped * 100 <= stats.samples_taken,
+        "dropped {} of {} samples",
+        stats.samples_dropped,
+        stats.samples_taken + stats.samples_dropped
+    );
+}
+
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn wall_clock_is_refused_off_linux() {

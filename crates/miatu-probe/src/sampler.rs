@@ -143,6 +143,15 @@ impl Sampler {
         }
     }
 
+    /// Threads with a wall-clock timer; 0 in CPU mode.
+    pub(crate) fn timed_threads(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Some(timers) = self.wall.as_ref() {
+            return timers.len();
+        }
+        0
+    }
+
     /// Disarms the timer and waits until no handler is running. Idempotent.
     pub(crate) fn halt(&mut self) {
         if self.halted {
@@ -505,6 +514,10 @@ mod wall {
                 return None;
             }
             Some(timer)
+        }
+
+        pub(crate) fn len(&self) -> usize {
+            self.timers.len()
         }
 
         pub(crate) fn delete_all(&mut self) {

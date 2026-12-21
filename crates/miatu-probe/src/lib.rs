@@ -398,6 +398,7 @@ fn launch(config: &Config, sink: Box<dyn Sink>, announce: bool) -> Result<Probe,
         period: config.period,
         period_nanos: config.period_nanos(),
         clock: config.clock,
+        hz: config.hz,
         // Fast enough that the 512-slot buffer does not fill between drains.
         tick: Duration::from_millis(if config.hz > 200 { 20 } else { 100 }),
         keep_empty_windows: config.keep_empty_windows,
