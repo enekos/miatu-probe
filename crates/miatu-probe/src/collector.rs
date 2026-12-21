@@ -25,15 +25,6 @@ const MIN_TICK: Duration = Duration::from_millis(5);
 /// How often wall-clock mode looks for threads that started or ended.
 const THREAD_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Nanoseconds of CPU one sample of a window stands for.
-///
-/// The timer is asked for one tick per `nominal` nanoseconds of process CPU
-/// time, but kernels deliver fewer: macOS falls behind as the rate goes up,
-/// and Linux cannot tick faster than its scheduler. Counting each sample as
-/// `nominal` would under-report, so the window's measured CPU time is spread
-/// over the ticks it actually got. Never below `nominal` (the timer cannot
-/// run fast), and capped so that a window with almost no ticks is not blown
-/// up into one enormous sample.
 /// The wait between drains: `base`, shortened in wall-clock mode so that
 /// `threads` timers ticking at `hz` fill at most half the sample buffer
 /// between two drains. Every timed thread ticks, idle or not, so a process
@@ -49,6 +40,15 @@ pub(crate) fn drain_interval(base: Duration, clock: Clock, threads: usize, hz: u
     Duration::from_micros(micros).clamp(MIN_TICK, base.max(MIN_TICK))
 }
 
+/// Nanoseconds of CPU one sample of a window stands for.
+///
+/// The timer is asked for one tick per `nominal` nanoseconds of process CPU
+/// time, but kernels deliver fewer: macOS falls behind as the rate goes up,
+/// and Linux cannot tick faster than its scheduler. Counting each sample as
+/// `nominal` would under-report, so the window's measured CPU time is spread
+/// over the ticks it actually got. Never below `nominal` (the timer cannot
+/// run fast), and capped so that a window with almost no ticks is not blown
+/// up into one enormous sample.
 pub(crate) fn effective_period(nominal: u64, cpu_nanos: Option<u64>, ticks: u64) -> u64 {
     match cpu_nanos {
         Some(cpu_nanos) if ticks > 0 => {
