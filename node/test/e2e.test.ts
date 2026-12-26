@@ -174,7 +174,7 @@ test('an application with its own SIGTERM handler still gets the signal, and the
   try {
     const result = await runNode(path.join(FIXTURES, 'busy.js'), {
       nodeArgs: REGISTER,
-      env: { MIATU_URL: server.origin, MIATU_KEY: 'k', APP_HANDLES_SIGTERM: '1' },
+      env: { MIATU_URL: server.origin, MIATU_KEY: 'k', APP_HANDLES_SIGTERM: 'on' },
       onStdout: (text, kill) => {
         if (text.includes('ready')) kill('SIGTERM');
       },
@@ -188,6 +188,33 @@ test('an application with its own SIGTERM handler still gets the signal, and the
     await server.close();
   }
 });
+
+for (const late of [false, true]) {
+  test(`a \`once\` handler set ${late ? 'before' : 'after'} the probe starts drains to its end`, async () => {
+    const server = await fakeServer();
+    try {
+      const result = await runNode(path.join(FIXTURES, 'busy.js'), {
+        nodeArgs: late ? [] : REGISTER,
+        env: {
+          MIATU_URL: server.origin,
+          MIATU_KEY: 'k',
+          APP_HANDLES_SIGTERM: 'once',
+          APP_DRAINS_MS: '1000',
+          ...(late ? { START_PROBE_LATE: '1' } : {}),
+        },
+        onStdout: (text, kill) => {
+          if (text.includes('ready')) kill('SIGTERM');
+        },
+      });
+      assert.match(result.stdout, /app-drained/);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(result.signal, null);
+      assert.ok(server.requests.length >= 1, 'flushed on SIGTERM');
+    } finally {
+      await server.close();
+    }
+  });
+}
 
 test('without an application handler SIGTERM still terminates the process, after a flush', async () => {
   const server = await fakeServer();

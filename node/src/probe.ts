@@ -170,8 +170,10 @@ class RunningProbe implements ProbeHandle {
   };
 
   private readonly onSigterm = (): void => {
-    // `once` has already removed this listener: what is left belongs to the application.
-    if (process.listenerCount('SIGTERM') > 0) {
+    // This listener runs first, before the application's `once` handlers are
+    // removed to be called: any other listener means the application decides
+    // when to exit, and killing the process would cut its shutdown short.
+    if (process.listeners('SIGTERM').some((listener) => listener !== this.onSigterm)) {
       void this.flush();
       return;
     }
@@ -281,7 +283,7 @@ class RunningProbe implements ProbeHandle {
     this.timer = setInterval(() => this.tick(), this.config.periodMs);
     this.timer.unref();
     process.on('beforeExit', this.onBeforeExit);
-    process.once('SIGTERM', this.onSigterm);
+    process.prependListener('SIGTERM', this.onSigterm);
   }
 
   private tick(): void {

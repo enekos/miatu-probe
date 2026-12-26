@@ -8,6 +8,7 @@ import {
   NO_GIT,
   profilesEndpoint,
   resolveConfig,
+  withoutCredentials,
   type ProbeOptions,
 } from '../src/config.js';
 import { memorySink } from '../src/sink.js';
@@ -158,4 +159,28 @@ test('revision, repository and project default from CI variables, then the check
 
 test('this checkout is read without running git', () => {
   assert.match(gitRevision(process.cwd()) ?? '', /^[0-9a-f]{40}$/);
+});
+
+test('credentials in a repository URL never leave the process', () => {
+  for (const [given, kept] of [
+    ['https://x-access-token:ghp_1@github.com/a/b.git', 'https://github.com/a/b.git'],
+    ['https://ghp_1@github.com/a/b', 'https://github.com/a/b'],
+    ['https://u:p@ss@github.com/a/b', 'https://github.com/a/b'],
+    ['ghp_1@github.com:a/b.git', 'github.com:a/b.git'],
+    ['https://u:p/q@github.com/a/b', undefined],
+    ['git@github.com:a/b.git', 'git@github.com:a/b.git'],
+    ['ssh://git@github.com/a/b', 'ssh://git@github.com/a/b'],
+    ['https://github.com/a/b?x=1', 'https://github.com/a/b?x=1'],
+    ['a/b', 'a/b'],
+  ] as const) {
+    assert.equal(withoutCredentials(given), kept, given);
+    for (const result of [
+      resolve({ ...BASE, BUILDKITE_REPO: given }),
+      resolve({ ...BASE, CIRCLE_REPOSITORY_URL: given }),
+      resolve({ ...BASE, MIATU_REPOSITORY: given }),
+      resolve(BASE, { repository: given }),
+    ]) {
+      assert.equal(result.kind === 'on' ? result.config.identity.repository : 'off', kept, given);
+    }
+  }
 });

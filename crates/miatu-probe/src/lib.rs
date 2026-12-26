@@ -281,10 +281,13 @@ pub fn start(config: Config) -> Result<Probe, Error> {
         Ok(sink) => {
             let probe = launch(&config, Box::new(sink), true)?;
             if probe.is_active() {
-                let origin = config.url.as_deref().unwrap_or_default();
+                let origin = config.url.as_ref().map(ToString::to_string);
                 log_once(
                     &LOGGED,
-                    format_args!("{}", config::describe(&config, origin)),
+                    format_args!(
+                        "{}",
+                        config::describe(&config, origin.as_deref().unwrap_or_default())
+                    ),
                 );
             }
             Ok(probe)
