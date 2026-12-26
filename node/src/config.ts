@@ -145,6 +145,21 @@ function ciRepository(env: Environment): string | undefined {
   return undefined;
 }
 
+/**
+ * `repository` without the user and password or token CI systems put in clone
+ * URLs; `git@host:path` names no secret and stays. `undefined` when an `@`
+ * is left that could still end a credential.
+ */
+export function withoutCredentials(repository: string): string | undefined {
+  const [, scheme = '', rest = ''] = repository.match(/^([a-z][a-z0-9+.-]*:\/\/)?(.*)$/is) ?? [];
+  const authority = rest.split(/[/?#]/, 1)[0] ?? '';
+  const at = authority.lastIndexOf('@');
+  const user = authority.slice(0, at + 1);
+  const bare = rest.slice(at + 1);
+  if (bare.includes('@')) return undefined;
+  return `${scheme}${user === 'git@' ? user : ''}${bare}`;
+}
+
 /** `git@github.com:acme/api.git` and `https://github.com/acme/api/` are `api`. */
 export function repositoryName(repository: string): string | undefined {
   const last = repository.replace(/\/+$/, '').split(/[/:]/).pop()?.replace(/\.git$/, '');
@@ -284,8 +299,9 @@ export function resolveConfig(
     text(env['MIATU_REVISION']) ??
     REVISION_VARIABLES.map((name) => text(env[name])).find((value) => value !== undefined) ??
     git.revision();
-  const repository =
+  const named =
     text(options.repository) ?? text(env['MIATU_REPOSITORY']) ?? ciRepository(env) ?? git.origin();
+  const repository = named === undefined ? undefined : withoutCredentials(named);
   const service = (text(options.service) ?? text(env['MIATU_SERVICE']) ?? serviceFallback()).slice(
     0,
     MAX_SERVICE_LENGTH,

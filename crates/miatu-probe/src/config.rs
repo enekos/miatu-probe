@@ -30,6 +30,28 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// The server's address. A user and password in it are used, never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ServerUrl(String);
+
+impl ServerUrl {
+    fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ServerUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(without_credentials(&self.0).as_deref().unwrap_or("***"))
+    }
+}
+
+impl fmt::Debug for ServerUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\"{self}\"")
+    }
+}
+
 /// What the probe samples and where it sends it.
 ///
 /// [`Config::from_env`] reads the `MIATU_*` variables; the setters override
@@ -39,7 +61,7 @@ impl fmt::Debug for Secret {
 #[must_use]
 pub struct Config {
     pub(crate) enabled: bool,
-    pub(crate) url: Option<String>,
+    pub(crate) url: Option<ServerUrl>,
     pub(crate) key: Option<Secret>,
     pub(crate) project: String,
     pub(crate) service: String,
@@ -106,7 +128,7 @@ impl Config {
         };
         let mut config = Self::new();
         config.enabled = !get("MIATU_PROBE").is_some_and(|v| v.eq_ignore_ascii_case("off"));
-        config.url = get("MIATU_URL");
+        config.url = get("MIATU_URL").map(ServerUrl);
         config.key = get("MIATU_KEY").map(Secret);
         if let Some(project) = get("MIATU_PROJECT") {
             config.project = project;
@@ -121,7 +143,8 @@ impl Config {
             .or_else(git::revision);
         config.repository = get("MIATU_REPOSITORY")
             .or_else(|| ci_repository(&get))
-            .or_else(git::origin);
+            .or_else(git::origin)
+            .and_then(|repository| without_credentials(&repository));
         if get("MIATU_PROJECT").is_none()
             && let Some(name) = config.repository.as_deref().and_then(repository_name)
         {
@@ -150,7 +173,7 @@ impl Config {
 
     /// Server origin, `http://` or `https://`.
     pub fn url(mut self, url: impl Into<String>) -> Self {
-        self.url = Some(url.into());
+        self.url = Some(ServerUrl(url.into()));
         self
     }
 
@@ -185,8 +208,9 @@ impl Config {
         self
     }
 
+    /// Repository URL. A user, password or token in it is left out.
     pub fn repository(mut self, repository: impl Into<String>) -> Self {
-        self.repository = Some(repository.into());
+        self.repository = without_credentials(&repository.into());
         self
     }
 
@@ -247,7 +271,7 @@ impl Config {
     }
 
     pub(crate) fn endpoint(&self) -> Result<String, Disabled> {
-        let url = self.url.as_deref().ok_or(Disabled::MissingUrl)?;
+        let url = self.url.as_ref().ok_or(Disabled::MissingUrl)?.expose();
         let origin = url.trim_end_matches('/');
         let rest = if let Some(rest) = origin.strip_prefix("https://") {
             if cfg!(not(feature = "https")) {
@@ -322,6 +346,23 @@ fn ci_repository(get: &impl Fn(&str) -> Option<String>) -> Option<String> {
             "VERCEL_GIT_REPO_SLUG",
         ],
     )
+}
+
+/// `url` without the user and password or token CI systems put in clone URLs;
+/// `git@host:path` names no secret and stays. `None` when an `@` is left that
+/// could still end a credential.
+fn without_credentials(url: &str) -> Option<String> {
+    let (scheme, rest) = match url.find("://") {
+        Some(at) => url.split_at(at + 3),
+        None => ("", url),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let (user, bare) = rest.split_at(authority.rfind('@').map_or(0, |at| at + 1));
+    if bare.contains('@') {
+        return None;
+    }
+    let user = if user == "git@" { user } else { "" };
+    Some(format!("{scheme}{user}{bare}"))
 }
 
 /// `acme/api.git`, `git@github.com:acme/api.git` and `https://…/api` are `api`.
@@ -550,6 +591,60 @@ mod tests {
         assert_eq!(
             config.repository.as_deref(),
             Some("https://gitlab.com/acme/web")
+        );
+    }
+
+    #[test]
+    fn credentials_in_urls_stay_in_the_process() {
+        for (given, kept) in [
+            (
+                "https://x-access-token:ghp_1@github.com/a/b.git",
+                Some("https://github.com/a/b.git"),
+            ),
+            (
+                "https://ghp_1@github.com/a/b",
+                Some("https://github.com/a/b"),
+            ),
+            (
+                "https://u:p@ss@github.com/a/b",
+                Some("https://github.com/a/b"),
+            ),
+            ("ghp_1@github.com:a/b.git", Some("github.com:a/b.git")),
+            ("https://u:p/q@github.com/a/b", None),
+            ("git@github.com:a/b.git", Some("git@github.com:a/b.git")),
+            ("ssh://git@github.com/a/b", Some("ssh://git@github.com/a/b")),
+            (
+                "https://github.com/a/b?x=1",
+                Some("https://github.com/a/b?x=1"),
+            ),
+            ("a/b", Some("a/b")),
+        ] {
+            assert_eq!(without_credentials(given).as_deref(), kept, "{given}");
+            for name in [
+                "MIATU_REPOSITORY",
+                "BUILDKITE_REPO",
+                "CIRCLE_REPOSITORY_URL",
+            ] {
+                let config = env(&[(name, given), ("GITHUB_REPOSITORY", "")]);
+                assert_eq!(config.repository.as_deref(), kept, "{name}");
+            }
+            assert_eq!(Config::new().repository(given).repository.as_deref(), kept);
+        }
+
+        let config = env(&[
+            ("MIATU_URL", "https://user:s3cret@miatu.example"),
+            ("MIATU_KEY", "k"),
+        ]);
+        let url = config.url.as_ref().unwrap();
+        let said = format!("{config:?} {}", describe(&config, &url.to_string()));
+        assert!(said.contains("https://miatu.example"), "{said}");
+        assert!(!said.contains("s3cret"), "{said}");
+        // The request itself still signs in to the proxy in front.
+        assert!(
+            config
+                .endpoint()
+                .unwrap()
+                .starts_with("https://user:s3cret@")
         );
     }
 

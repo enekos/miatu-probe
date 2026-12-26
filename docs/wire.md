@@ -21,7 +21,7 @@ Query parameters, URL-encoded:
 | `version` | no | `service.version` |
 | `env` | no | `deployment.environment.name`, default `production` |
 | `revision` | no | git commit sha of the build (`vcs.ref.head.revision`) |
-| `repository` | no | repository URL (`vcs.repository.url.full`) |
+| `repository` | no | repository URL (`vcs.repository.url.full`), without any user, password or token |
 | `probe` | no | probe name and version, e.g. `miatu-probe-rust/0.1.0` |
 
 The pprof message:
@@ -98,7 +98,7 @@ Answers:
 | 400 | `{"error": "…"}`: not a profile, or a required parameter is missing | drops the batch, logs once |
 | 401 / 403 | wrong or missing key | drops, logs once, keeps trying each window |
 | 413 | too large | drops |
-| 408 / 429 / 5xx, or no answer | maybe `Retry-After: seconds` | keeps the batch if memory allows, retries with backoff, drops oldest first |
+| 408 / 429 / 5xx, or no answer | maybe `Retry-After: seconds` | keeps the batch if memory allows, retries after `Retry-After` when it is above 0, else with backoff; drops oldest first |
 | 3xx | | drops: a redirect is never followed, so the key goes nowhere else |
 
 A batch sent twice is stored once: the server keeps a digest of each body.

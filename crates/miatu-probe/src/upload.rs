@@ -153,13 +153,14 @@ impl Backoff {
         self.failures = 0;
     }
 
-    /// The wait before the next attempt: `retry_after` capped at five minutes,
-    /// else `min * 2^failures` capped at `max` and scaled into its upper half.
+    /// The wait before the next attempt: `retry_after`, at least `min` and at
+    /// most five minutes, else `min * 2^failures` capped at `max` and scaled into its upper half.
     pub(crate) fn next(&mut self, retry_after: Option<Duration>) -> Duration {
         let failures = self.failures;
         self.failures = failures.saturating_add(1);
-        if let Some(after) = retry_after {
-            return after.min(MAX_RETRY_AFTER);
+        // Zero names no delay: obeying it would retry in a hot loop.
+        if let Some(after) = retry_after.filter(|after| !after.is_zero()) {
+            return after.min(MAX_RETRY_AFTER).max(self.min);
         }
         let ceiling = self
             .min
@@ -366,6 +367,17 @@ mod tests {
         );
         backoff.reset();
         assert!(backoff.next(None) <= min);
+    }
+
+    #[test]
+    fn a_retry_after_of_zero_still_backs_off() {
+        let min = Duration::from_secs(1);
+        let mut backoff = Backoff::new(min, Duration::from_secs(60), 42);
+        for failures in 0..6u32 {
+            let wait = backoff.next(Some(Duration::ZERO));
+            assert!(wait >= min * 2u32.pow(failures) / 2, "{failures}: {wait:?}");
+        }
+        assert_eq!(backoff.next(Some(Duration::from_millis(1))), min);
     }
 
     #[test]

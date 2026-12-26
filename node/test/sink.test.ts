@@ -81,6 +81,23 @@ test('a 429 is retried after Retry-After with the same bytes', async () => {
   }
 });
 
+test('a Retry-After of 0 is retried with backoff, not at once', async () => {
+  const server = await fakeServer((_request, index) =>
+    index < 2 ? { status: 503, headers: { 'retry-after': '0' } } : { status: 200 },
+  );
+  try {
+    const { sink } = sinkFor(server, { backoffBaseMs: 200, backoffMaxMs: 1000 });
+    sink.push(batch('limited'));
+    await until(() => sink.stats().uploadsOk === 1);
+    const at = server.requests.map((request) => request.atMs);
+    assert.equal(at.length, 3);
+    assert.ok((at[1] ?? 0) - (at[0] ?? 0) >= 190, `first retry ${at.join()}`);
+    assert.ok((at[2] ?? 0) - (at[1] ?? 0) >= 390, `second retry ${at.join()}`);
+  } finally {
+    await server.close();
+  }
+});
+
 test('a 5xx is retried with backoff, then the batch is dropped after the last attempt', async () => {
   const server = await fakeServer(() => ({ status: 503 }));
   try {

@@ -92,7 +92,8 @@ type Outcome = { readonly kind: 'done' } | { readonly kind: 'retry'; readonly de
 function retryAfterMs(header: string | null): number | undefined {
   if (header === null) return undefined;
   const seconds = Number(header.trim());
-  if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+  // 0 names no delay: the probe's own backoff applies.
+  if (!Number.isFinite(seconds) || seconds <= 0) return undefined;
   return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
 }
 
